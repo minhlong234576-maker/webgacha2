@@ -217,6 +217,7 @@ def _init(con: sqlite3.Connection) -> None:
             caption TEXT NOT NULL DEFAULT '',
             size_bytes INTEGER NOT NULL,
             created_at INTEGER NOT NULL,
+            is_shared INTEGER NOT NULL DEFAULT 0,
             media_data BLOB
         );
         CREATE INDEX IF NOT EXISTS idx_memories_player_date
@@ -267,6 +268,16 @@ def _init(con: sqlite3.Connection) -> None:
         if "media_data" not in memory_cols:
             con.execute("ALTER TABLE memories ADD COLUMN media_data BLOB")
         con.execute("PRAGMA user_version = 3")
+
+    if user_ver < 4:
+        memory_cols = {row[1] for row in con.execute("PRAGMA table_info(memories)")}
+        if "is_shared" not in memory_cols:
+            con.execute("ALTER TABLE memories ADD COLUMN is_shared INTEGER NOT NULL DEFAULT 0")
+        con.execute(
+            "CREATE INDEX IF NOT EXISTS idx_memories_shared_date "
+            "ON memories(is_shared, created_at DESC, id DESC)"
+        )
+        con.execute("PRAGMA user_version = 4")
 
     has_stat1 = con.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sqlite_stat1'"
@@ -391,7 +402,7 @@ def create_memory(
 
 _MEMORY_METADATA_COLUMNS = (
     "id, player, storage_name, mime_type, media_kind, caption, size_bytes, created_at, "
-    "media_data IS NOT NULL AS has_media_blob"
+    "is_shared, media_data IS NOT NULL AS has_media_blob"
 )
 
 
@@ -401,6 +412,42 @@ def list_memories(player: str, limit: int = 250) -> list[dict[str, Any]]:
         f"SELECT {_MEMORY_METADATA_COLUMNS} FROM memories WHERE player = ? "
         "ORDER BY created_at DESC, id DESC LIMIT ?", (player, limit)
     )))
+
+
+def list_shared_memories(limit: int = 60) -> list[dict[str, Any]]:
+    """Kỷ niệm đã công khai của mọi người, mới nhất trước."""
+    limit = max(1, min(250, int(limit)))
+    return run_read(lambda con: rows(con.execute(
+        f"SELECT {_MEMORY_METADATA_COLUMNS} FROM memories WHERE is_shared = 1 "
+        "ORDER BY created_at DESC, id DESC LIMIT ?", (limit,)
+    )))
+
+
+def get_shared_memory(memory_id: int) -> dict[str, Any] | None:
+    """Kỷ niệm công khai theo id — dùng để xem media của người khác."""
+    return run_read(lambda con: row_dict(con.execute(
+        f"SELECT {_MEMORY_METADATA_COLUMNS} FROM memories WHERE id = ? AND is_shared = 1",
+        (int(memory_id),)
+    ).fetchone()))
+
+
+def set_memory_shared(player: str, memory_id: int, is_shared: bool) -> dict[str, Any] | None:
+    """Bật/tắt công khai cho một kỷ niệm của chính người chơi đó."""
+    def inner(con: sqlite3.Connection) -> dict[str, Any] | None:
+        row = row_dict(con.execute(
+            f"SELECT {_MEMORY_METADATA_COLUMNS} FROM memories WHERE id = ? AND player = ?",
+            (int(memory_id), player)
+        ).fetchone())
+        if row is None:
+            return None
+        con.execute(
+            "UPDATE memories SET is_shared = ? WHERE id = ? AND player = ?",
+            (1 if is_shared else 0, int(memory_id), player),
+        )
+        row["is_shared"] = 1 if is_shared else 0
+        return row
+
+    return run(inner)
 
 
 def get_memory(player: str, memory_id: int) -> dict[str, Any] | None:

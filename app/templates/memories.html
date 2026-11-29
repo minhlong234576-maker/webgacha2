@@ -93,11 +93,22 @@
         <div class="memory-card-meta">
           <span>{{ memory.created_label }}</span><span aria-hidden="true">·</span><span>{{ memory.size_label }}</span>
         </div>
-        <form class="memory-delete-form" method="post" action="/api/memories/{{ memory.id }}/delete"
-              data-delete-memory>
-          <input type="hidden" name="csrf" value="{{ csrf }}">
-          <button type="submit" aria-label="Xóa kỷ niệm: {{ memory.caption if memory.caption else memory.created_label }}">Xóa</button>
-        </form>
+        <div class="memory-card-actions">
+          <form class="memory-share-form" method="post" action="/api/memories/{{ memory.id }}/share"
+                data-share-memory>
+            <input type="hidden" name="csrf" value="{{ csrf }}">
+            <input type="hidden" name="shared" value="{{ '0' if memory.is_shared else '1' }}">
+            <button type="submit" aria-pressed="{{ 'true' if memory.is_shared else 'false' }}"
+                    aria-label="{{ 'Đưa về riêng tư' if memory.is_shared else 'Chia sẻ kỷ niệm này cho mọi người' }}">
+              {{ 'Công khai' if memory.is_shared else 'Chia sẻ' }}
+            </button>
+          </form>
+          <form class="memory-delete-form" method="post" action="/api/memories/{{ memory.id }}/delete"
+                data-delete-memory>
+            <input type="hidden" name="csrf" value="{{ csrf }}">
+            <button type="submit" aria-label="Xóa kỷ niệm: {{ memory.caption if memory.caption else memory.created_label }}">Xóa</button>
+          </form>
+        </div>
       </div>
     </article>
     {% endfor %}
@@ -109,6 +120,54 @@
       <p class="memories-kicker">TRANG ĐẦU TIÊN</p>
       <h3>Album còn đang chờ câu chuyện đầu tiên.</h3>
       <p>Chọn một tấm ảnh, GIF vui hoặc video ngắn ở phía trên để bắt đầu.</p>
+    </div>
+  </div>
+  {% endif %}
+</section>
+
+<section class="memory-collection memory-shared-collection" aria-labelledby="shared-title">
+  <div class="collection-heading">
+    <div>
+      <p class="memories-kicker">GÓC CHUNG</p>
+      <h2 id="shared-title">Kỷ niệm của mọi người <span>{{ shared_memories|length }}</span></h2>
+    </div>
+    <p class="shared-hint">Những khoảnh khắc người chơi chọn chia sẻ công khai.</p>
+  </div>
+
+  {% if shared_memories %}
+  <div class="memory-grid">
+    {% for memory in shared_memories %}
+    <article class="memory-card is-shared">
+      <div class="memory-visual">
+        {% if memory.media_kind == 'video' %}
+        <video controls playsinline preload="metadata" aria-label="Video kỷ niệm của {{ memory.player }}">
+          <source src="{{ memory.media_url }}" type="{{ memory.mime_type }}">
+          Trình duyệt không hỗ trợ phát video này.
+        </video>
+        <span class="memory-type-tag">VIDEO</span>
+        {% else %}
+        <img src="{{ memory.media_url }}"
+             alt="{{ memory.caption if memory.caption else 'Ảnh kỷ niệm ngày ' ~ memory.created_label }}"
+             loading="lazy" decoding="async">
+        <span class="memory-type-tag">{{ 'GIF' if memory.mime_type == 'image/gif' else 'ẢNH' }}</span>
+        {% endif %}
+      </div>
+      <div class="memory-card-copy">
+        <p class="memory-caption">{{ memory.caption if memory.caption else 'Một khoảnh khắc không lời.' }}</p>
+        <div class="memory-card-meta">
+          <span class="memory-owner">{{ memory.player }}</span><span aria-hidden="true">·</span><span>{{ memory.created_label }}</span>
+        </div>
+      </div>
+    </article>
+    {% endfor %}
+  </div>
+  {% else %}
+  <div class="memory-empty">
+    <div class="empty-stamp" aria-hidden="true"><span>✳</span><b>02</b></div>
+    <div>
+      <p class="memories-kicker">CHƯA CÓ GÌ</p>
+      <h3>Chưa ai chia sẻ kỷ niệm.</h3>
+      <p>Bấm nút Chia sẻ trên một kỷ niệm của bạn để nó xuất hiện ở đây.</p>
     </div>
   </div>
   {% endif %}
@@ -187,6 +246,30 @@
   document.querySelectorAll("[data-delete-memory]").forEach((deleteForm) => {
     deleteForm.addEventListener("submit", (event) => {
       if (!window.confirm("Xóa kỷ niệm này khỏi album?")) event.preventDefault();
+    });
+  });
+
+  document.querySelectorAll("[data-share-memory]").forEach((shareForm) => {
+    shareForm.addEventListener("submit", async (event) => {
+      if (!window.fetch) return;
+      event.preventDefault();
+      const button = shareForm.querySelector("button");
+      if (button) button.disabled = true;
+      try {
+        const response = await fetch(shareForm.action, {
+          method: "POST", body: new FormData(shareForm),
+          headers: { "Accept": "application/json", "X-CSRF": shareForm.elements.csrf.value },
+        });
+        const data = await response.json();
+        if (!response.ok) {
+          if (response.status === 401 && data.redirect) { window.location.assign(data.redirect); return; }
+          throw new Error(data.detail || "Không chia sẻ được kỷ niệm này.");
+        }
+        window.location.assign("/memories?notice=" + (data.is_shared ? "shared" : "unshared"));
+      } catch (error) {
+        status.textContent = error.message || "Kết nối bị gián đoạn. Hãy thử lại.";
+        if (button) button.disabled = false;
+      }
     });
   });
   window.addEventListener("pagehide", () => { if (previewUrl) URL.revokeObjectURL(previewUrl); });

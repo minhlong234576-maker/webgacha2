@@ -767,27 +767,37 @@ async def open_case(request: Request, slug: str):
     }
 
 
+def _memory_view(row: dict) -> dict:
+    """Bổ sung nhãn hiển thị cho một dòng kỷ niệm (dùng chung album riêng + feed chung)."""
+    item = dict(row)
+    item["media_url"] = f"/api/memories/{item['id']}/media"
+    item["created_label"] = datetime.fromtimestamp(
+        int(item["created_at"]), tz=VN_TZ
+    ).strftime("%d/%m/%Y")
+    size = int(item["size_bytes"])
+    item["size_label"] = (
+        f"{size / (1024 * 1024):.1f} MB" if size >= 1024 * 1024
+        else f"{max(1, size // 1024)} KB"
+    )
+    item["is_shared"] = bool(item.get("is_shared"))
+    return item
+
+
 @app.get("/memories", response_class=HTMLResponse)
 async def memories_page(request: Request):
     ctx = await require_player(request)
     if isinstance(ctx, RedirectResponse):
         return ctx
 
-    items = store.list_memories(ctx["login_name"], memories.MAX_USER_MEMORY_COUNT)
-    for item in items:
-        item["media_url"] = f"/api/memories/{item['id']}/media"
-        item["created_label"] = datetime.fromtimestamp(
-            int(item["created_at"]), tz=VN_TZ
-        ).strftime("%d/%m/%Y")
-        size = int(item["size_bytes"])
-        item["size_label"] = (
-            f"{size / (1024 * 1024):.1f} MB" if size >= 1024 * 1024
-            else f"{max(1, size // 1024)} KB"
-        )
+    items = [_memory_view(row) for row in
+             store.list_memories(ctx["login_name"], memories.MAX_USER_MEMORY_COUNT)]
     used_bytes = sum(int(item["size_bytes"]) for item in items)
+    shared_items = [_memory_view(row) for row in store.list_shared_memories(60)]
     notices = {
         "saved": "Kỷ niệm đã được cất vào album.",
         "deleted": "Kỷ niệm đã được xóa.",
+        "shared": "Kỷ niệm đã được chia sẻ cho mọi người.",
+        "unshared": "Đã đưa kỷ niệm về riêng tư.",
     }
     errors = {
         "type": "Chọn JPEG, PNG, GIF, WebP, MP4 hoặc WebM.",
@@ -801,6 +811,7 @@ async def memories_page(request: Request):
         "memories.html",
         **ctx,
         memories=items,
+        shared_memories=shared_items,
         memory_count=len(items),
         memory_max_count=memories.MAX_USER_MEMORY_COUNT,
         memory_used_bytes=used_bytes,
@@ -897,7 +908,10 @@ async def memory_media(request: Request, memory_id: int):
         return owner
     row = store.get_memory(owner, memory_id)
     if row is None:
-        return JSONResponse({"detail": "Không tìm thấy kỷ niệm."}, status_code=404)
+        # Không phải của mình -> có thể là kỷ niệm đã công khai của người khác.
+        row = store.get_shared_memory(memory_id)
+        if row is None:
+            return JSONResponse({"detail": "Không tìm thấy kỷ niệm."}, status_code=404)
     allowed_types = {
         "image/jpeg", "image/png", "image/gif", "image/webp", "video/mp4", "video/webm"
     }
@@ -975,6 +989,34 @@ async def memory_delete(request: Request, memory_id: int):
     if "text/html" in request.headers.get("accept", "").lower():
         return RedirectResponse("/memories?notice=deleted", status_code=303)
     return JSONResponse({"ok": True})
+
+
+@app.post("/api/memories/{memory_id}/share")
+async def memory_share(request: Request, memory_id: int):
+    """Bật/tắt công khai một kỷ niệm của chính người gửi."""
+    owner = _memory_owner(request)
+    if isinstance(owner, JSONResponse):
+        return owner
+    if not is_same_origin(request):
+        return _memory_error_response(request, 403, "Yêu cầu không cùng nguồn.")
+    try:
+        form = await request.form(max_files=0, max_fields=2, max_part_size=1024)
+    except Exception:
+        return _memory_error_response(request, 400, "Biểu mẫu không hợp lệ.")
+    if not _memory_post_allowed(request, form):
+        return _memory_error_response(request, 403, "Phiên hết hạn, tải lại trang.")
+    shared_raw = form.get("shared", "")
+    if isinstance(shared_raw, str):
+        shared = shared_raw.strip().lower() in {"1", "true", "on", "yes"}
+    else:
+        shared = bool(shared_raw)
+    row = store.set_memory_shared(owner, memory_id, shared)
+    if row is None:
+        return _memory_error_response(request, 404, "Không tìm thấy kỷ niệm.")
+    if "text/html" in request.headers.get("accept", "").lower():
+        notice = "shared" if shared else "unshared"
+        return RedirectResponse(f"/memories?notice={notice}", status_code=303)
+    return JSONResponse({"ok": True, "is_shared": bool(row["is_shared"])})
 
 
 @app.get("/inventory", response_class=HTMLResponse)

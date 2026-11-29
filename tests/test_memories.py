@@ -204,6 +204,69 @@ def run() -> None:
         )
         check("per-library item quota enforced transactionally", quota is None)
 
+        # --- Chia sẻ kỷ niệm công khai ---------------------------------------
+        login(client, "MemoryOwner")
+        shared_upload = client.post(
+            "/api/memories", files={"file": ("share.png", PNG_1PX, "image/png")},
+            data={"caption": "Khoảnh khắc chung", "csrf": "memory-test-csrf"},
+        )
+        check("memory uploaded for sharing", shared_upload.status_code == 201, shared_upload.text[:120])
+        shared_id = shared_upload.json()["memory"]["id"]
+
+        private_media = client.get(f"/api/memories/{shared_id}/media")
+        check("owner reads own private memory",
+              private_media.status_code == 200 and private_media.content == PNG_1PX)
+
+        login(client, "AnotherPlayer")
+        response = client.get(f"/api/memories/{shared_id}/media")
+        check("other account cannot read unshared memory", response.status_code == 404, response.text[:120])
+
+        # Bật công khai bằng form HTML (không có JS) -> redirect về album.
+        login(client, "MemoryOwner")
+        response = client.post(
+            f"/api/memories/{shared_id}/share", data={"csrf": "memory-test-csrf", "shared": "1"},
+            headers={"Accept": "text/html"}, follow_redirects=False,
+        )
+        check("share toggle redirects to album",
+              response.status_code == 303 and response.headers.get("location") == "/memories?notice=shared",
+              f"{response.status_code}, {response.headers.get('location')}")
+        check("memory marked as shared in DB",
+              bool(web_store.get_shared_memory(shared_id)))
+
+        login(client, "AnotherPlayer")
+        response = client.get(f"/api/memories/{shared_id}/media")
+        check("other account can read shared memory",
+              response.status_code == 200 and response.content == PNG_1PX,
+              f"{response.status_code}")
+        shared_feed = client.get("/memories")
+        check("shared feed shows another player's memory",
+              shared_feed.status_code == 200
+              and "Khoảnh khắc chung" in shared_feed.text
+              and "MemoryOwner" in shared_feed.text,
+              f"status={shared_feed.status_code}")
+
+        # Người khác không tắt công khai kỷ niệm của người này.
+        response = client.post(
+            f"/api/memories/{shared_id}/share", data={"csrf": "memory-test-csrf", "shared": "0"}
+        )
+        check("other account cannot unshare owner's memory", response.status_code == 404, response.text[:120])
+
+        # Tắt công khai -> media riêng tư trở lại.
+        login(client, "MemoryOwner")
+        response = client.post(
+            f"/api/memories/{shared_id}/share", data={"csrf": "memory-test-csrf", "shared": "0"}
+        )
+        check("owner can unshare own memory",
+              response.status_code == 200 and response.json()["is_shared"] is False, response.text[:120])
+        login(client, "AnotherPlayer")
+        response = client.get(f"/api/memories/{shared_id}/media")
+        check("unshared memory is private again", response.status_code == 404, response.text[:120])
+
+        # CSRF vẫn bắt buộc cho thao tác chia sẻ.
+        login(client, "MemoryOwner")
+        response = client.post(f"/api/memories/{shared_id}/share", data={"shared": "1"})
+        check("share requires CSRF", response.status_code == 403, response.text[:120])
+
         # Existing file-backed entries remain available until their owner deletes them.
         legacy_name = "b" * 32 + ".png"
         legacy_path = memories_service.media_path(legacy_name)
@@ -246,9 +309,14 @@ def run() -> None:
                 "SELECT caption, media_data IS NULL FROM memories WHERE storage_name = ?",
                 (legacy_name,),
             ).fetchone()
+            shared_col = old_db.execute(
+                "SELECT is_shared FROM memories WHERE storage_name = ?", (legacy_name,)
+            ).fetchone()
             version = old_db.execute("PRAGMA user_version").fetchone()[0]
             check("legacy schema adds nullable BLOB column without losing media metadata",
-                  migrated == ("keep me", 1) and version == 3, str((migrated, version)))
+                  migrated == ("keep me", 1) and version == 4, str((migrated, version)))
+            check("legacy schema gains is_shared column defaulting to private",
+                  shared_col == (0,), str(shared_col))
         finally:
             old_db.close()
     finally:
