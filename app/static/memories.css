@@ -108,6 +108,29 @@
 .memory-shared-collection { margin-top: 44px; }
 .shared-hint { max-width: 34ch; margin: 0; color: var(--memory-muted); font-size: 12px; text-align: right; }
 .memory-owner { color: hsl(var(--accent-text, var(--accent))); font-weight: 700; }
+.memory-social { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
+.memory-like-form button,
+.memory-comment-toggle { display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border: 1px solid var(--memory-line); border-radius: 999px; background: transparent; color: var(--memory-muted); font: inherit; font-size: 11px; cursor: pointer; transition: border-color .15s ease, color .15s ease; }
+.memory-like-form button:hover,
+.memory-comment-toggle:hover { border-color: hsl(var(--accent-strong) / .5); color: hsl(var(--accent-strong)); }
+.memory-like-form button[aria-pressed="true"] { border-color: hsl(var(--accent-strong) / .55); background: hsl(var(--accent) / .14); color: hsl(var(--accent-strong)); }
+.memory-like-form button[aria-pressed="true"] span[aria-hidden] { color: hsl(4 70% 58%); }
+.memory-like-form button:disabled { opacity: .6; cursor: progress; }
+.memory-comment-toggle[aria-expanded="true"] { border-color: hsl(var(--accent-strong) / .55); background: hsl(var(--accent) / .14); color: hsl(var(--accent-strong)); }
+.memory-comments { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--memory-line); }
+.memory-comment-list { display: flex; flex-direction: column; gap: 10px; margin: 0 0 12px; padding: 0; list-style: none; }
+.memory-comment-body { margin: 0 0 3px; color: var(--memory-ink); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.memory-comment-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin: 0; color: var(--memory-muted); font-size: 10px; }
+.memory-comment-meta form { display: inline; }
+.memory-comment-meta button { padding: 0; border: 0; background: transparent; color: var(--memory-muted); font: inherit; font-size: 10px; text-decoration: underline; cursor: pointer; }
+.memory-comment-meta button:hover { color: hsl(4 58% 42%); }
+.memory-comment-empty { margin: 0 0 10px; color: var(--memory-muted); font-size: 11px; }
+.memory-comment-form { display: flex; flex-direction: column; gap: 7px; }
+.memory-comment-form textarea { width: 100%; min-height: 52px; resize: vertical; padding: 8px 10px; border: 1px solid var(--memory-line); border-radius: 10px; background: hsl(var(--surface-base)); color: var(--memory-ink); font: inherit; font-size: 12px; line-height: 1.5; }
+.memory-comment-form textarea:focus-visible { outline: 3px solid hsl(var(--accent) / .28); border-color: hsl(var(--accent-strong)); }
+.memory-comment-form button { align-self: flex-end; padding: 6px 14px; border: 0; border-radius: 9px; background: hsl(var(--accent-strong)); color: white; font: inherit; font-size: 12px; font-weight: 700; cursor: pointer; }
+.memory-comment-form button:disabled { opacity: .6; cursor: progress; }
+.memory-comment-feedback { margin: 7px 0 0; color: hsl(4 58% 42%); font-size: 11px; }
 .memory-empty { display: flex; min-height: 180px; align-items: center; gap: 23px; padding: 28px clamp(22px, 5vw, 52px); border: 1px dashed var(--memory-line); border-radius: 19px; background: hsl(var(--surface-raised)); }
 .memory-empty p:last-child { max-width: 58ch; margin: 0; color: var(--memory-muted); font-size: 13px; line-height: 1.6; }
 .empty-stamp { position: relative; display: grid; width: 82px; height: 82px; flex: 0 0 82px; place-items: center; border: 1px solid hsl(var(--accent-strong) / .36); border-radius: 50%; color: hsl(var(--accent-strong)); rotate: -12deg; }
@@ -155,6 +178,10 @@
   .memory-delete-form { right: 8px; bottom: 7px; }
   .memory-delete-form button { font-size: 10px; }
   .memory-share-form button { font-size: 10px; padding: 4px 8px; }
+  .memory-social { flex-wrap: wrap; margin-top: 8px; }
+  .memory-like-form button,
+  .memory-comment-toggle { font-size: 10px; padding: 4px 9px; }
+  .memory-comment-form textarea { min-height: 44px; }
   .memory-card-meta { font-size: 9px; gap: 4px; }
   .memory-empty { min-height: 0; align-items: start; gap: 15px; padding: 22px 17px; }
   .empty-stamp { width: 59px; height: 59px; flex-basis: 59px; }

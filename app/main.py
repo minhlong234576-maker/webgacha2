@@ -793,6 +793,19 @@ async def memories_page(request: Request):
              store.list_memories(ctx["login_name"], memories.MAX_USER_MEMORY_COUNT)]
     used_bytes = sum(int(item["size_bytes"]) for item in items)
     shared_items = [_memory_view(row) for row in store.list_shared_memories(60)]
+    # Like + bình luận: gom 1 lần theo tập id để không N+1.
+    viewer = ctx["login_name"]
+    like_counts = store.memory_like_counts([int(i["id"]) for i in shared_items])
+    comments_by_memory = store.memory_comments_by_memory([int(i["id"]) for i in shared_items])
+    liked_ids = store.liked_memory_ids(viewer, [int(i["id"]) for i in shared_items])
+    for item in shared_items:
+        item["like_count"] = like_counts.get(int(item["id"]), 0)
+        item["liked"] = int(item["id"]) in liked_ids
+        item["comments"] = comments_by_memory.get(int(item["id"]), [])
+        for comment in item["comments"]:
+            comment["created_label"] = datetime.fromtimestamp(
+                int(comment["created_at"]), tz=VN_TZ
+            ).strftime("%d/%m/%Y")
     notices = {
         "saved": "Kỷ niệm đã được cất vào album.",
         "deleted": "Kỷ niệm đã được xóa.",
@@ -1017,6 +1030,93 @@ async def memory_share(request: Request, memory_id: int):
         notice = "shared" if shared else "unshared"
         return RedirectResponse(f"/memories?notice={notice}", status_code=303)
     return JSONResponse({"ok": True, "is_shared": bool(row["is_shared"])})
+
+
+@app.post("/api/memories/{memory_id}/like")
+async def memory_like(request: Request, memory_id: int):
+    """Like/bỏ like một kỷ niệm công khai. Yêu cầu đăng nhập."""
+    owner = _memory_owner(request)
+    if isinstance(owner, JSONResponse):
+        return owner
+    if not is_same_origin(request):
+        return _memory_error_response(request, 403, "Yêu cầu không cùng nguồn.")
+    try:
+        form = await request.form(max_files=0, max_fields=1, max_part_size=1024)
+    except Exception:
+        return _memory_error_response(request, 400, "Biểu mẫu không hợp lệ.")
+    if not _memory_post_allowed(request, form):
+        return _memory_error_response(request, 403, "Phiên hết hạn, tải lại trang.")
+    liked = store.toggle_memory_like(owner, memory_id)
+    if liked is None:
+        return _memory_error_response(request, 404, "Không tìm thấy kỷ niệm.")
+    counts = store.memory_like_counts([memory_id])
+    return JSONResponse({"ok": True, "liked": liked, "count": counts.get(int(memory_id), 0)})
+
+
+@app.get("/api/memories/{memory_id}/comments")
+async def memory_comments(request: Request, memory_id: int):
+    """Danh sách bình luận của một kỷ niệm công khai. Yêu cầu đăng nhập."""
+    owner = _memory_owner(request)
+    if isinstance(owner, JSONResponse):
+        return owner
+    if store.get_shared_memory(memory_id) is None:
+        return JSONResponse({"detail": "Không tìm thấy kỷ niệm."}, status_code=404)
+    comments = store.list_memory_comments(memory_id)
+    for comment in comments:
+        comment["created_label"] = datetime.fromtimestamp(
+            int(comment["created_at"]), tz=VN_TZ
+        ).strftime("%d/%m/%Y")
+    return JSONResponse({"comments": comments})
+
+
+@app.post("/api/memories/{memory_id}/comments")
+async def memory_comment_create(request: Request, memory_id: int):
+    """Viết bình luận cho một kỷ niệm công khai. Yêu cầu đăng nhập."""
+    owner = _memory_owner(request)
+    if isinstance(owner, JSONResponse):
+        return owner
+    if not is_same_origin(request):
+        return _memory_error_response(request, 403, "Yêu cầu không cùng nguồn.")
+    try:
+        form = await request.form(max_files=0, max_fields=2, max_part_size=1024)
+    except Exception:
+        return _memory_error_response(request, 400, "Biểu mẫu không hợp lệ.")
+    if not _memory_post_allowed(request, form):
+        return _memory_error_response(request, 403, "Phiên hết hạn, tải lại trang.")
+    body = form.get("body", "")
+    if not isinstance(body, str):
+        return _memory_error_response(request, 400, "Bình luận không hợp lệ.")
+    body = body.strip()
+    if not body:
+        return _memory_error_response(request, 400, "Viết gì đó đi.")
+    if len(body) > 500:
+        return _memory_error_response(request, 400, "Bình luận tối đa 500 ký tự.")
+    comment = store.add_memory_comment(owner, memory_id, body)
+    if comment is None:
+        return _memory_error_response(request, 404, "Không tìm thấy kỷ niệm.")
+    comment["created_label"] = datetime.fromtimestamp(
+        int(comment["created_at"]), tz=VN_TZ
+    ).strftime("%d/%m/%Y")
+    return JSONResponse({"comment": comment}, status_code=201)
+
+
+@app.post("/api/memories/comments/{comment_id}/delete")
+async def memory_comment_delete(request: Request, comment_id: int):
+    """Xoá bình luận của chính người viết. Yêu cầu đăng nhập."""
+    owner = _memory_owner(request)
+    if isinstance(owner, JSONResponse):
+        return owner
+    if not is_same_origin(request):
+        return _memory_error_response(request, 403, "Yêu cầu không cùng nguồn.")
+    try:
+        form = await request.form(max_files=0, max_fields=1, max_part_size=1024)
+    except Exception:
+        return _memory_error_response(request, 400, "Biểu mẫu không hợp lệ.")
+    if not _memory_post_allowed(request, form):
+        return _memory_error_response(request, 403, "Phiên hết hạn, tải lại trang.")
+    if not store.delete_memory_comment(owner, comment_id):
+        return _memory_error_response(request, 404, "Không tìm thấy bình luận.")
+    return JSONResponse({"ok": True})
 
 
 @app.get("/inventory", response_class=HTMLResponse)

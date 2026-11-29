@@ -267,6 +267,99 @@ def run() -> None:
         response = client.post(f"/api/memories/{shared_id}/share", data={"shared": "1"})
         check("share requires CSRF", response.status_code == 403, response.text[:120])
 
+        # --- Like & bình luận (chỉ trên kỷ niệm công khai) ---------------------
+        # Bật công khai lại để test like/bình luận.
+        client.post(f"/api/memories/{shared_id}/share",
+                    data={"csrf": "memory-test-csrf", "shared": "1"})
+
+        # Không đăng nhập thì không like/bình luận được.
+        client.cookies.clear()
+        response = client.post(f"/api/memories/{shared_id}/like", data={"csrf": "memory-test-csrf"})
+        check("like requires login", response.status_code == 401, response.text[:120])
+        response = client.get(f"/api/memories/{shared_id}/comments")
+        check("reading comments requires login", response.status_code == 401, response.text[:120])
+        response = client.post(f"/api/memories/{shared_id}/comments",
+                               data={"csrf": "memory-test-csrf", "body": "x"})
+        check("posting comment requires login", response.status_code == 401, response.text[:120])
+
+        login(client, "AnotherPlayer")
+        response = client.post(f"/api/memories/{shared_id}/like",
+                               data={"csrf": "memory-test-csrf"})
+        check("like toggles on", response.status_code == 200
+              and response.json()["liked"] is True
+              and response.json()["count"] == 1, response.text[:120])
+        response = client.post(f"/api/memories/{shared_id}/like",
+                               data={"csrf": "memory-test-csrf"})
+        check("like toggles off", response.status_code == 200
+              and response.json()["liked"] is False
+              and response.json()["count"] == 0, response.text[:120])
+
+        # Bình luận rỗng / quá dài đều bị chặn.
+        response = client.post(f"/api/memories/{shared_id}/comments",
+                               data={"csrf": "memory-test-csrf", "body": "   "})
+        check("empty comment rejected", response.status_code == 400, response.text[:120])
+        response = client.post(f"/api/memories/{shared_id}/comments",
+                               data={"csrf": "memory-test-csrf", "body": "x" * 501})
+        check("oversized comment rejected", response.status_code == 400, response.text[:120])
+
+        response = client.post(f"/api/memories/{shared_id}/comments",
+                               data={"csrf": "memory-test-csrf", "body": "Khoảnh khắc đẹp quá!"})
+        check("comment created", response.status_code == 201, response.text[:120])
+        comment_id = response.json()["comment"]["id"]
+        response = client.get(f"/api/memories/{shared_id}/comments")
+        check("comment listed with author",
+              response.status_code == 200
+              and response.json()["comments"][0]["body"] == "Khoảnh khắc đẹp quá!"
+              and response.json()["comments"][0]["player"] == "AnotherPlayer",
+              response.text[:160])
+
+        # Người khác không xoá được bình luận của người này.
+        login(client, "MemoryOwner")
+        response = client.post(f"/api/memories/comments/{comment_id}/delete",
+                               data={"csrf": "memory-test-csrf"})
+        check("other account cannot delete someone's comment", response.status_code == 404,
+              response.text[:120])
+
+        # Người viết xoá được bình luận của mình.
+        login(client, "AnotherPlayer")
+        response = client.post(f"/api/memories/comments/{comment_id}/delete",
+                               data={"csrf": "memory-test-csrf"})
+        check("author can delete own comment", response.status_code == 200, response.text[:120])
+        response = client.get(f"/api/memories/{shared_id}/comments")
+        check("deleted comment is gone",
+              response.status_code == 200 and not response.json()["comments"],
+              response.text[:120])
+
+        # CSRF bắt buộc cho like và bình luận.
+        response = client.post(f"/api/memories/{shared_id}/like", data={})
+        check("like requires CSRF", response.status_code == 403, response.text[:120])
+        response = client.post(f"/api/memories/{shared_id}/comments", data={"body": "x"})
+        check("comment requires CSRF", response.status_code == 403, response.text[:120])
+
+        # Kỷ niệm riêng tư không like/bình luận được.
+        login(client, "MemoryOwner")
+        private_id = web_store.run(lambda con: int(con.execute(
+            "INSERT INTO memories (player, storage_name, mime_type, media_kind, caption, "
+            "size_bytes, created_at, is_shared) VALUES (?, ?, ?, ?, ?, ?, ?, 0)",
+            ("MemoryOwner", "c" * 32 + ".png", "image/png", "image", "rieng tu",
+             len(PNG_1PX), web_store.now()),
+        ).lastrowid))
+        response = client.post(f"/api/memories/{private_id}/like", data={"csrf": "memory-test-csrf"})
+        check("cannot like a private memory", response.status_code == 404, response.text[:120])
+        response = client.post(f"/api/memories/{private_id}/comments",
+                               data={"csrf": "memory-test-csrf", "body": "x"})
+        check("cannot comment on a private memory", response.status_code == 404, response.text[:120])
+
+        # Trang album hiển thị nút like + khung bình luận cho kỷ niệm công khai.
+        login(client, "AnotherPlayer")
+        page = client.get("/memories")
+        check("shared card shows like button and comment box",
+              page.status_code == 200
+              and "data-like-memory" in page.text
+              and "data-comment-form" in page.text
+              and "data-comment-toggle" in page.text,
+              f"status={page.status_code}")
+
         # Existing file-backed entries remain available until their owner deletes them.
         legacy_name = "b" * 32 + ".png"
         legacy_path = memories_service.media_path(legacy_name)
@@ -314,9 +407,17 @@ def run() -> None:
             ).fetchone()
             version = old_db.execute("PRAGMA user_version").fetchone()[0]
             check("legacy schema adds nullable BLOB column without losing media metadata",
-                  migrated == ("keep me", 1) and version == 4, str((migrated, version)))
+                  migrated == ("keep me", 1) and version == 5, str((migrated, version)))
             check("legacy schema gains is_shared column defaulting to private",
                   shared_col == (0,), str(shared_col))
+            legacy_tables = {
+                row[0] for row in old_db.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                )
+            }
+            check("legacy schema gains like and comment tables",
+                  {"memory_likes", "memory_comments"} <= legacy_tables,
+                  str(sorted(legacy_tables)))
         finally:
             old_db.close()
     finally:

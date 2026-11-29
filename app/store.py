@@ -222,6 +222,21 @@ def _init(con: sqlite3.Connection) -> None:
         );
         CREATE INDEX IF NOT EXISTS idx_memories_player_date
             ON memories(player, created_at DESC, id DESC);
+        CREATE TABLE IF NOT EXISTS memory_likes (
+            memory_id INTEGER NOT NULL,
+            player TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY (memory_id, player)
+        );
+        CREATE INDEX IF NOT EXISTS idx_memory_likes_memory ON memory_likes(memory_id);
+        CREATE TABLE IF NOT EXISTS memory_comments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            memory_id INTEGER NOT NULL,
+            player TEXT NOT NULL,
+            body TEXT NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_memory_comments_memory ON memory_comments(memory_id, id);
         CREATE INDEX IF NOT EXISTS idx_pulls_rarity_paid ON pulls(rarity, prize_coin);
         CREATE INDEX IF NOT EXISTS idx_pulls_player_cost ON pulls(player, cost);
         CREATE INDEX IF NOT EXISTS idx_inv_player_val ON inventory(player, status, value DESC, id DESC);
@@ -278,6 +293,28 @@ def _init(con: sqlite3.Connection) -> None:
             "ON memories(is_shared, created_at DESC, id DESC)"
         )
         con.execute("PRAGMA user_version = 4")
+
+    if user_ver < 5:
+        con.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS memory_likes (
+                memory_id INTEGER NOT NULL,
+                player TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (memory_id, player)
+            );
+            CREATE INDEX IF NOT EXISTS idx_memory_likes_memory ON memory_likes(memory_id);
+            CREATE TABLE IF NOT EXISTS memory_comments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                memory_id INTEGER NOT NULL,
+                player TEXT NOT NULL,
+                body TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_memory_comments_memory ON memory_comments(memory_id, id);
+            """
+        )
+        con.execute("PRAGMA user_version = 5")
 
     has_stat1 = con.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sqlite_stat1'"
@@ -446,6 +483,127 @@ def set_memory_shared(player: str, memory_id: int, is_shared: bool) -> dict[str,
         )
         row["is_shared"] = 1 if is_shared else 0
         return row
+
+    return run(inner)
+
+
+# --- Like & bình luận cho kỷ niệm công khai -----------------------------------
+
+def memory_like_counts(memory_ids: list[int]) -> dict[int, int]:
+    """Đếm like cho nhiều kỷ niệm trong 1 truy vấn (tránh N+1)."""
+    if not memory_ids:
+        return {}
+    placeholders = ",".join("?" * len(memory_ids))
+    return run_read(lambda con: {
+        int(row["memory_id"]): int(row["n"])
+        for row in con.execute(
+            f"SELECT memory_id, COUNT(*) AS n FROM memory_likes "
+            f"WHERE memory_id IN ({placeholders}) GROUP BY memory_id",
+            [int(pk) for pk in memory_ids],
+        )
+    })
+
+
+def toggle_memory_like(player: str, memory_id: int) -> bool | None:
+    """Bật/tắt like. Trả True nếu đang thích, False nếu đã bỏ, None nếu kỷ niệm không tồn tại."""
+    def inner(con: sqlite3.Connection) -> bool | None:
+        exists = con.execute(
+            "SELECT 1 FROM memories WHERE id = ? AND is_shared = 1", (int(memory_id),)
+        ).fetchone()
+        if exists is None:
+            return None
+        liked = con.execute(
+            "SELECT 1 FROM memory_likes WHERE memory_id = ? AND player = ?",
+            (int(memory_id), player),
+        ).fetchone()
+        if liked:
+            con.execute(
+                "DELETE FROM memory_likes WHERE memory_id = ? AND player = ?",
+                (int(memory_id), player),
+            )
+            return False
+        con.execute(
+            "INSERT INTO memory_likes (memory_id, player, created_at) VALUES (?, ?, ?)",
+            (int(memory_id), player, now()),
+        )
+        return True
+
+    return run(inner)
+
+
+def has_liked_memory(player: str, memory_id: int) -> bool:
+    return run_read(lambda con: con.execute(
+        "SELECT 1 FROM memory_likes WHERE memory_id = ? AND player = ?",
+        (int(memory_id), player),
+    ).fetchone() is not None)
+
+
+def liked_memory_ids(player: str, memory_ids: list[int]) -> set[int]:
+    """Tập id kỷ niệm mà người này đã like (1 truy vấn cho nhiều id)."""
+    if not memory_ids:
+        return set()
+    placeholders = ",".join("?" * len(memory_ids))
+    return {
+        int(row["memory_id"])
+        for row in run_read(lambda con: rows(con.execute(
+            f"SELECT memory_id FROM memory_likes WHERE player = ? "
+            f"AND memory_id IN ({placeholders})",
+            [player] + [int(pk) for pk in memory_ids],
+        )))
+    }
+
+
+def add_memory_comment(player: str, memory_id: int, body: str) -> dict[str, Any] | None:
+    """Thêm bình luận cho một kỷ niệm. Trả None nếu kỷ niệm không tồn tại."""
+    def inner(con: sqlite3.Connection) -> dict[str, Any] | None:
+        exists = con.execute(
+            "SELECT 1 FROM memories WHERE id = ? AND is_shared = 1", (int(memory_id),)
+        ).fetchone()
+        if exists is None:
+            return None
+        cur = con.execute(
+            "INSERT INTO memory_comments (memory_id, player, body, created_at) VALUES (?, ?, ?, ?)",
+            (int(memory_id), player, body, now()),
+        )
+        return row_dict(con.execute(
+            "SELECT id, memory_id, player, body, created_at FROM memory_comments WHERE id = ?",
+            (int(cur.lastrowid),),
+        ).fetchone())
+
+    return run(inner)
+
+
+def list_memory_comments(memory_id: int, limit: int = 50) -> list[dict[str, Any]]:
+    limit = max(1, min(200, int(limit)))
+    return run_read(lambda con: rows(con.execute(
+        "SELECT id, memory_id, player, body, created_at FROM memory_comments "
+        "WHERE memory_id = ? ORDER BY id ASC LIMIT ?", (int(memory_id), limit)
+    )))
+
+
+def memory_comments_by_memory(memory_ids: list[int]) -> dict[int, list[dict[str, Any]]]:
+    """Bình luận của nhiều kỷ niệm trong 1 truy vấn (tránh N+1)."""
+    if not memory_ids:
+        return {}
+    placeholders = ",".join("?" * len(memory_ids))
+    grouped: dict[int, list[dict[str, Any]]] = {int(pk): [] for pk in memory_ids}
+    for row in run_read(lambda con: rows(con.execute(
+        f"SELECT id, memory_id, player, body, created_at FROM memory_comments "
+        f"WHERE memory_id IN ({placeholders}) ORDER BY id ASC",
+        [int(pk) for pk in memory_ids],
+    ))):
+        grouped.setdefault(int(row["memory_id"]), []).append(row)
+    return grouped
+
+
+def delete_memory_comment(player: str, comment_id: int) -> bool:
+    """Xoá bình luận của chính người viết."""
+    def inner(con: sqlite3.Connection) -> bool:
+        cur = con.execute(
+            "DELETE FROM memory_comments WHERE id = ? AND player = ?",
+            (int(comment_id), player),
+        )
+        return cur.rowcount > 0
 
     return run(inner)
 
