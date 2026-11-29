@@ -1,0 +1,195 @@
+{% extends "base.html" %}
+{% block title %}Kỷ niệm của bạn · JellyVale{% endblock %}
+{% block meta_description %}Album riêng để cất ảnh, GIF và video của bạn trên JellyVale.{% endblock %}
+{% block page_class %}memories-page{% endblock %}
+{% block content %}
+<section class="memories-hero" aria-labelledby="memories-title">
+  <div class="memories-intro">
+    <p class="memories-kicker"><span aria-hidden="true">✳</span> ALBUM CỦA BẠN</p>
+    <h1 id="memories-title">Khoảnh khắc nhỏ,<br><em>cất lại thật lâu.</em></h1>
+    <p class="memories-lead">Ảnh, GIF và video chỉ dành cho bạn. Thêm một dòng chú thích để mai này nhớ rõ hơn.</p>
+  </div>
+  <div class="memories-seal" aria-hidden="true">
+    <span class="seal-orbit"></span><span class="seal-spark">✳</span>
+    <span class="seal-label">JELLY<br>VALE</span>
+  </div>
+  <div class="privacy-ribbon"><span aria-hidden="true">⌑</span> Riêng tư · chỉ bạn xem được</div>
+</section>
+
+{% if notice %}<p class="memory-flash success" role="status">{{ notice }}</p>{% endif %}
+{% if error %}<p class="memory-flash error" role="alert">{{ error }}</p>{% endif %}
+
+<section class="memory-workbench" aria-labelledby="upload-title">
+  <div class="workbench-heading">
+    <div>
+      <p class="memories-kicker">THÊM VÀO ALBUM</p>
+      <h2 id="upload-title">Cất một khoảnh khắc</h2>
+    </div>
+    <span class="format-note">Ảnh · GIF · video</span>
+  </div>
+  <form id="memory-upload" action="/api/memories" method="post" enctype="multipart/form-data">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <div class="upload-grid">
+      <label class="memory-dropzone" for="memory-file" data-dropzone>
+        <span class="dropzone-mark" aria-hidden="true">＋</span>
+        <span class="dropzone-title">Chọn tệp hoặc thả vào đây</span>
+        <span class="dropzone-help">JPEG, PNG, GIF, WebP, MP4, WebM · tối đa 50 MB</span>
+        <input id="memory-file" name="file" type="file"
+               accept="image/jpeg,image/png,image/gif,image/webp,video/mp4,video/webm"
+               aria-describedby="memory-file-help memory-upload-status" required>
+      </label>
+      <div class="memory-preview" id="memory-preview" hidden aria-label="Xem trước tệp đã chọn"></div>
+      <div class="memory-caption-wrap">
+        <label for="memory-caption">Một dòng để nhớ</label>
+        <textarea id="memory-caption" name="caption" maxlength="500" rows="3"
+                  placeholder="Chiều mưa, quán quen, và chiếc bánh cuối cùng…"></textarea>
+        <span class="caption-hint" id="memory-file-help">Tùy chọn · tối đa 500 ký tự</span>
+      </div>
+      <div class="memory-submit-row">
+        <p class="memory-limit-copy">{{ memory_count }} / {{ memory_max_count }} khoảnh khắc<br><span>Giới hạn lưu trữ 500 MB</span></p>
+        <button class="memory-save-button" type="submit" id="memory-save-button">
+          <span aria-hidden="true">✳</span> Lưu kỷ niệm
+        </button>
+      </div>
+    </div>
+    <div class="upload-feedback" id="memory-upload-status" role="status" aria-live="polite"></div>
+    <progress class="memory-progress" id="memory-progress" aria-label="Đang tải kỷ niệm lên" hidden></progress>
+  </form>
+</section>
+
+<section class="memory-collection" aria-labelledby="collection-title">
+  <div class="collection-heading">
+    <div>
+      <p class="memories-kicker">GÓC LƯU GIỮ</p>
+      <h2 id="collection-title">Những ngày đáng nhớ <span>{{ memory_count }}</span></h2>
+    </div>
+    <div class="storage-meter">
+      <progress value="{{ memory_used_bytes }}" max="{{ memory_total_bytes }}"
+                aria-label="Dung lượng album đang sử dụng"></progress>
+      <span>{{ (memory_used_bytes / 1048576)|round(1) }} / 500 MB</span>
+    </div>
+  </div>
+
+  {% if memories %}
+  <div class="memory-grid">
+    {% for memory in memories %}
+    <article class="memory-card">
+      <div class="memory-visual">
+        {% if memory.media_kind == 'video' %}
+        <video controls playsinline preload="metadata" aria-label="Video kỷ niệm {{ memory.created_label }}">
+          <source src="{{ memory.media_url }}" type="{{ memory.mime_type }}">
+          Trình duyệt không hỗ trợ phát video này.
+        </video>
+        <span class="memory-type-tag">VIDEO</span>
+        {% else %}
+        <img src="{{ memory.media_url }}"
+             alt="{{ memory.caption if memory.caption else 'Ảnh kỷ niệm ngày ' ~ memory.created_label }}"
+             loading="lazy" decoding="async">
+        <span class="memory-type-tag">{{ 'GIF' if memory.mime_type == 'image/gif' else 'ẢNH' }}</span>
+        {% endif %}
+      </div>
+      <div class="memory-card-copy">
+        <p class="memory-caption">{{ memory.caption if memory.caption else 'Một khoảnh khắc không lời.' }}</p>
+        <div class="memory-card-meta">
+          <span>{{ memory.created_label }}</span><span aria-hidden="true">·</span><span>{{ memory.size_label }}</span>
+        </div>
+        <form class="memory-delete-form" method="post" action="/api/memories/{{ memory.id }}/delete"
+              data-delete-memory>
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <button type="submit" aria-label="Xóa kỷ niệm: {{ memory.caption if memory.caption else memory.created_label }}">Xóa</button>
+        </form>
+      </div>
+    </article>
+    {% endfor %}
+  </div>
+  {% else %}
+  <div class="memory-empty">
+    <div class="empty-stamp" aria-hidden="true"><span>✳</span><b>01</b></div>
+    <div>
+      <p class="memories-kicker">TRANG ĐẦU TIÊN</p>
+      <h3>Album còn đang chờ câu chuyện đầu tiên.</h3>
+      <p>Chọn một tấm ảnh, GIF vui hoặc video ngắn ở phía trên để bắt đầu.</p>
+    </div>
+  </div>
+  {% endif %}
+</section>
+
+<script nonce="{{ csp_nonce }}">
+(() => {
+  const form = document.getElementById("memory-upload");
+  const input = document.getElementById("memory-file");
+  const dropzone = document.querySelector("[data-dropzone]");
+  const preview = document.getElementById("memory-preview");
+  const status = document.getElementById("memory-upload-status");
+  const progress = document.getElementById("memory-progress");
+  const submit = document.getElementById("memory-save-button");
+  const maxBytes = 50 * 1024 * 1024;
+  let previewUrl = null;
+
+  const showSelectedFile = (file) => {
+    if (previewUrl) URL.revokeObjectURL(previewUrl);
+    preview.replaceChildren();
+    status.textContent = "";
+    if (!file) { preview.hidden = true; return; }
+    if (file.size > maxBytes) {
+      preview.hidden = true;
+      status.textContent = "Tệp vượt giới hạn 50 MB. Hãy chọn tệp nhỏ hơn.";
+      return;
+    }
+    previewUrl = URL.createObjectURL(file);
+    const media = document.createElement(file.type.startsWith("video/") ? "video" : "img");
+    media.src = previewUrl;
+    media.alt = file.type.startsWith("video/") ? "Xem trước video đã chọn" : "Xem trước ảnh đã chọn";
+    if (media.tagName === "VIDEO") { media.muted = true; media.playsInline = true; media.controls = true; }
+    const label = document.createElement("span");
+    label.textContent = file.name;
+    preview.append(media, label);
+    preview.hidden = false;
+  };
+
+  input.addEventListener("change", () => showSelectedFile(input.files[0]));
+  ["dragenter", "dragover"].forEach((name) => dropzone.addEventListener(name, (event) => {
+    event.preventDefault(); dropzone.classList.add("is-dragging");
+  }));
+  ["dragleave", "drop"].forEach((name) => dropzone.addEventListener(name, (event) => {
+    event.preventDefault(); dropzone.classList.remove("is-dragging");
+  }));
+  dropzone.addEventListener("drop", (event) => {
+    const files = event.dataTransfer && event.dataTransfer.files;
+    if (!files || !files.length) return;
+    const transfer = new DataTransfer(); transfer.items.add(files[0]); input.files = transfer.files;
+    showSelectedFile(files[0]);
+  });
+
+  form.addEventListener("submit", async (event) => {
+    if (!window.fetch || !input.files.length) return;
+    event.preventDefault();
+    const file = input.files[0];
+    if (file.size > maxBytes) { showSelectedFile(file); return; }
+    submit.disabled = true; progress.hidden = false; status.textContent = "Đang cất kỷ niệm…";
+    try {
+      const response = await fetch(form.action, {
+        method: "POST", body: new FormData(form),
+        headers: { "Accept": "application/json", "X-CSRF": form.elements.csrf.value },
+      });
+      const data = await response.json();
+      if (!response.ok) {
+        if (response.status === 401 && data.redirect) { window.location.assign(data.redirect); return; }
+        throw new Error(data.detail || "Không thể lưu tệp này.");
+      }
+      window.location.assign("/memories?notice=saved");
+    } catch (error) {
+      status.textContent = error.message || "Kết nối bị gián đoạn. Hãy thử lại.";
+      submit.disabled = false; progress.hidden = true;
+    }
+  });
+
+  document.querySelectorAll("[data-delete-memory]").forEach((deleteForm) => {
+    deleteForm.addEventListener("submit", (event) => {
+      if (!window.confirm("Xóa kỷ niệm này khỏi album?")) event.preventDefault();
+    });
+  });
+  window.addEventListener("pagehide", () => { if (previewUrl) URL.revokeObjectURL(previewUrl); });
+})();
+</script>
+{% endblock %}

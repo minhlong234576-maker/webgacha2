@@ -6,7 +6,7 @@ from dotenv import load_dotenv
 ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(ROOT / ".env")
 
-SESSION_SECRET = os.getenv("SESSION_SECRET", "dev-only-change-me")
+SESSION_SECRET = os.getenv("SESSION_SECRET", "dev-only-change-me").strip() or "dev-only-change-me"
 HOST = os.getenv("HOST", "127.0.0.1")
 PORT = int(os.getenv("PORT", "8080"))
 
@@ -34,6 +34,19 @@ ADMIN_USERS = {
     if name.strip()
 }
 STATIC_DIR = ROOT / "app" / "static"
+
+
+def validate_runtime_config() -> None:
+    """Refuse live-money mode when session cookies use a known default key."""
+    secret = SESSION_SECRET.strip()
+    weak_secrets = {
+        "dev-only-change-me",
+        "doi-chuoi-nay-thanh-chuoi-ngau-nhien",
+    }
+    if not dry_run() and (not secret or secret in weak_secrets):
+        raise RuntimeError(
+            "SESSION_SECRET must be set to a unique random value when GACHA_DRY_RUN=false"
+        )
 
 
 def pika_ready() -> bool:

@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      PYTHONUTF8: "1"
+      GACHA_DRY_RUN: "true"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - name: Install runtime dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Compile Python sources
+        run: python -m compileall -q app tests
+      - name: Validate gacha catalog JSON
+        run: python -m json.tool gacha.json > /dev/null
+      - name: Check test path hygiene
+        run: python tests/test_paths_static.py
+      - name: Run chatbot tests
+        run: python tests/test_chatbot.py
+      - name: Check production session configuration
+        run: python tests/test_config_security.py
+      - name: Check catalog cache invalidation
+        run: python tests/test_gacha_cache.py
+      - name: Check private memory gallery
+        run: python tests/test_memories.py

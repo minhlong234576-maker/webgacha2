@@ -14,14 +14,20 @@ from pathlib import Path
 from urllib.parse import quote
 
 from fastapi import FastAPI, Form, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.routing import Match
 from fastapi.templating import Jinja2Templates
 
-from . import admins, bank, bots, catalog_admin, chatbot, game, liveplayers, pika, store
+from . import admins, bank, bots, catalog_admin, chatbot, game, liveplayers, memories, pika, store
 from .roulette import roulette_manager
-from .config import PIKA_SERVER_UUID, SESSION_SECRET, pika_ready, session_https_only
+from .config import (
+    PIKA_SERVER_UUID,
+    SESSION_SECRET,
+    pika_ready,
+    session_https_only,
+    validate_runtime_config,
+)
 from .errors import MoneyError
 from .gacha import (
     find_listing,
@@ -103,6 +109,7 @@ KIND_LABELS = {
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    validate_runtime_config()
     store.init()
     # Nap danh sach OP TRUOC khi phuc vu request. Neu khong nap, admin
     # cua phai doi toi vong nen 60s moi thay link "Admin" trong menu.
@@ -225,7 +232,7 @@ async def add_security_headers(request: Request, call_next):
         "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
         "font-src 'self' https://fonts.gstatic.com; "
         "img-src 'self' data: blob:; "
-        "media-src 'self'; "
+        "media-src 'self' blob:; "
         "connect-src 'self'; "
         "object-src 'none'; "
         "base-uri 'self'; "
@@ -242,6 +249,10 @@ app.add_middleware(
     same_site="lax",
     https_only=session_https_only(),
     max_age=60 * 60 * 12,
+)
+app.add_middleware(
+    memories.MemoryUploadLimitMiddleware,
+    max_bytes=memories.MAX_MEMORY_REQUEST_BYTES,
 )
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
@@ -319,7 +330,7 @@ def require_login(request: Request) -> tuple[str, str] | RedirectResponse:
 # Cac duong dan duoc phep quay lai sau khi dang nhap. Chi nhan path noi bo
 # (bat dau bang "/") va khong chua "//" — chong open-redirect.
 _SAFE_NEXT_PREFIXES = ("/gacha", "/case/", "/battles", "/battle/", "/bonus",
-                        "/roulette", "/upgrade", "/inventory", "/vi", "/admin")
+                        "/roulette", "/upgrade", "/inventory", "/memories", "/vi", "/admin")
 
 
 def safe_next(raw: str | None) -> str:
@@ -754,6 +765,216 @@ async def open_case(request: Request, slug: str):
         "balance_fmt": format_coin(batch.balance),
         "balance": batch.balance,
     }
+
+
+@app.get("/memories", response_class=HTMLResponse)
+async def memories_page(request: Request):
+    ctx = await require_player(request)
+    if isinstance(ctx, RedirectResponse):
+        return ctx
+
+    items = store.list_memories(ctx["login_name"], memories.MAX_USER_MEMORY_COUNT)
+    for item in items:
+        item["media_url"] = f"/api/memories/{item['id']}/media"
+        item["created_label"] = datetime.fromtimestamp(
+            int(item["created_at"]), tz=VN_TZ
+        ).strftime("%d/%m/%Y")
+        size = int(item["size_bytes"])
+        item["size_label"] = (
+            f"{size / (1024 * 1024):.1f} MB" if size >= 1024 * 1024
+            else f"{max(1, size // 1024)} KB"
+        )
+    used_bytes = sum(int(item["size_bytes"]) for item in items)
+    notices = {
+        "saved": "Kỷ niệm đã được cất vào album.",
+        "deleted": "Kỷ niệm đã được xóa.",
+    }
+    errors = {
+        "type": "Chọn JPEG, PNG, GIF, WebP, MP4 hoặc WebM.",
+        "limit": "Mỗi tệp tối đa 50 MB; album có giới hạn dung lượng lưu trữ.",
+        "quota": "Album đã đạt giới hạn 250 kỷ niệm hoặc 500 MB.",
+        "session": "Phiên đã hết hạn. Tải lại trang rồi thử lại.",
+        "failed": "Không thể lưu tệp này. Kiểm tra định dạng rồi thử lại.",
+    }
+    return render(
+        request,
+        "memories.html",
+        **ctx,
+        memories=items,
+        memory_count=len(items),
+        memory_max_count=memories.MAX_USER_MEMORY_COUNT,
+        memory_used_bytes=used_bytes,
+        memory_total_bytes=memories.MAX_USER_MEMORY_BYTES,
+        notice=notices.get(request.query_params.get("notice", ""), ""),
+        error=errors.get(request.query_params.get("error", ""), ""),
+        memory_page=True,
+    )
+
+
+def _memory_owner(request: Request) -> str | JSONResponse:
+    auth = api_auth(request)
+    if isinstance(auth, JSONResponse):
+        return auth
+    owner = request.session.get("login_name")
+    if not isinstance(owner, str) or not owner.strip():
+        return JSONResponse({"detail": "Chưa đăng nhập."}, status_code=401)
+    return owner
+
+
+def _memory_post_allowed(request: Request, form) -> bool:
+    if not is_same_origin(request):
+        return False
+    expected = request.session.get("csrf")
+    supplied = request.headers.get("x-csrf") or form.get("csrf")
+    return bool(
+        isinstance(expected, str) and isinstance(supplied, str)
+        and expected and supplied and hmac.compare_digest(expected, supplied)
+    )
+
+
+def _memory_error_response(request: Request, status_code: int, message: str):
+    if "text/html" in request.headers.get("accept", "").lower():
+        slug = {413: "limit", 415: "type", 409: "quota", 403: "session"}.get(
+            status_code, "failed"
+        )
+        return RedirectResponse(f"/memories?error={slug}", status_code=303)
+    return JSONResponse({"detail": message}, status_code=status_code)
+
+
+@app.post("/api/memories")
+async def memory_upload(request: Request):
+    owner = _memory_owner(request)
+    if isinstance(owner, JSONResponse):
+        return owner
+    if not is_same_origin(request):
+        return _memory_error_response(request, 403, "Yêu cầu không cùng nguồn.")
+    try:
+        form = await request.form(max_files=1, max_fields=2, max_part_size=8192)
+    except Exception:
+        return _memory_error_response(request, 400, "Biểu mẫu tải lên không hợp lệ.")
+    if not _memory_post_allowed(request, form):
+        return _memory_error_response(request, 403, "Phiên hết hạn, tải lại trang.")
+
+    upload = form.get("file")
+    caption = form.get("caption", "")
+    if not hasattr(upload, "read"):
+        return _memory_error_response(request, 400, "Hãy chọn một ảnh hoặc video.")
+    if not isinstance(caption, str) or len(caption) > 500:
+        return _memory_error_response(request, 400, "Lời nhắn tối đa 500 ký tự.")
+
+    stored_name = None
+    try:
+        stored_name, mime_type, media_kind, size_bytes = await memories.validate_upload(upload)
+        row = store.create_memory(
+            owner, stored_name, mime_type, media_kind, caption.strip(), size_bytes, upload.file,
+            max_count=memories.MAX_USER_MEMORY_COUNT,
+            max_total_bytes=memories.MAX_USER_MEMORY_BYTES,
+        )
+        if row is None:
+            raise memories.MemoryUploadError(
+                "Album đã đạt giới hạn 250 kỷ niệm hoặc 500 MB.", 409
+            )
+    except memories.MemoryUploadError as exc:
+        return _memory_error_response(request, exc.status_code, exc.message)
+    except Exception:
+        log.exception("Không lưu được kỷ niệm cho tài khoản %s", owner)
+        return _memory_error_response(request, 500, "Không thể lưu kỷ niệm lúc này.")
+
+    if "text/html" in request.headers.get("accept", "").lower():
+        return RedirectResponse("/memories?notice=saved", status_code=303)
+    return JSONResponse({"memory": {
+        "id": row["id"], "caption": row["caption"], "media_type": row["mime_type"],
+        "media_kind": row["media_kind"], "size_bytes": row["size_bytes"],
+        "created_at": row["created_at"],
+        "media_url": f"/api/memories/{row['id']}/media",
+    }}, status_code=201)
+
+
+@app.get("/api/memories/{memory_id}/media")
+async def memory_media(request: Request, memory_id: int):
+    owner = _memory_owner(request)
+    if isinstance(owner, JSONResponse):
+        return owner
+    row = store.get_memory(owner, memory_id)
+    if row is None:
+        return JSONResponse({"detail": "Không tìm thấy kỷ niệm."}, status_code=404)
+    allowed_types = {
+        "image/jpeg", "image/png", "image/gif", "image/webp", "video/mp4", "video/webm"
+    }
+    if row.get("mime_type") not in allowed_types:
+        return JSONResponse({"detail": "Không tìm thấy kỷ niệm."}, status_code=404)
+
+    common_headers = {
+        "Cache-Control": "private, no-store",
+        "Vary": "Cookie",
+        "X-Content-Type-Options": "nosniff",
+        "Cross-Origin-Resource-Policy": "same-origin",
+        "Referrer-Policy": "no-referrer",
+    }
+    if row.get("has_media_blob"):
+        size = int(row["size_bytes"])
+        try:
+            offset, length, status = memories.parse_byte_range(
+                request.headers.get("range"), size
+            )
+        except ValueError:
+            return Response(
+                status_code=416,
+                headers={**common_headers, "Accept-Ranges": "bytes",
+                         "Content-Range": f"bytes */{size}", "Content-Length": "0"},
+            )
+        try:
+            connection, blob = store.open_memory_blob(memory_id)
+        except LookupError:
+            return JSONResponse({"detail": "Không tìm thấy kỷ niệm."}, status_code=404)
+        except Exception:
+            log.exception("Không đọc được media SQLite của kỷ niệm %s", memory_id)
+            return JSONResponse({"detail": "Không thể đọc kỷ niệm lúc này."}, status_code=500)
+
+        headers = {
+            **common_headers,
+            "Accept-Ranges": "bytes",
+            "Content-Length": str(length),
+        }
+        if status == 206:
+            headers["Content-Range"] = f"bytes {offset}-{offset + length - 1}/{size}"
+        return StreamingResponse(
+            memories.stream_blob(connection, blob, offset, length),
+            status_code=status,
+            media_type=row["mime_type"],
+            headers=headers,
+        )
+
+    # Compatibility for memories uploaded before BLOB storage was introduced.
+    path = memories.media_path(row.get("storage_name", ""))
+    if path is None or not path.is_file():
+        return JSONResponse({"detail": "Không tìm thấy kỷ niệm."}, status_code=404)
+    return FileResponse(path, media_type=row["mime_type"], headers=common_headers)
+
+
+@app.post("/api/memories/{memory_id}/delete")
+async def memory_delete(request: Request, memory_id: int):
+    owner = _memory_owner(request)
+    if isinstance(owner, JSONResponse):
+        return owner
+    if not is_same_origin(request):
+        return _memory_error_response(request, 403, "Yêu cầu không cùng nguồn.")
+    try:
+        form = await request.form(max_files=0, max_fields=1, max_part_size=1024)
+    except Exception:
+        return _memory_error_response(request, 400, "Biểu mẫu không hợp lệ.")
+    if not _memory_post_allowed(request, form):
+        return _memory_error_response(request, 403, "Phiên hết hạn, tải lại trang.")
+    try:
+        deleted = memories.delete_owned_memory(owner, memory_id)
+    except Exception:
+        log.exception("Không xóa được kỷ niệm %s của tài khoản %s", memory_id, owner)
+        return _memory_error_response(request, 500, "Không thể xóa kỷ niệm lúc này.")
+    if not deleted:
+        return _memory_error_response(request, 404, "Không tìm thấy kỷ niệm.")
+    if "text/html" in request.headers.get("accept", "").lower():
+        return RedirectResponse("/memories?notice=deleted", status_code=303)
+    return JSONResponse({"ok": True})
 
 
 @app.get("/inventory", response_class=HTMLResponse)

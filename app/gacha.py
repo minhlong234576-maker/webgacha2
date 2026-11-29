@@ -4,14 +4,16 @@ import json
 import os
 import random
 import re
+from copy import deepcopy
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 
 from .config import ROOT, STATIC_DIR, dry_run, nexo_withdraw_enabled
 
-# Thu muc chua `gacha.json`. File cu the co the tro bang bien moi truong
-# `GACHA_FILE` (server test dung ban sao tam) — doc DONG sau moi lan goi
-# de luon khop voi `catalog_admin`, tranh viec doc sai file khi env bi doi.
+# Thu muc chua `gacha.json`. File co the tro bang `GACHA_FILE` (test dung ban
+# sao tam); doc lai duong dan moi lan goi. Cache load_cases duoc lam moi theo
+# stat signature nen thay doi qua `catalog_admin` co hieu luc ngay.
 GACHA_DIR = ROOT
 GACHA_NAME = "gacha.json"
 
@@ -133,13 +135,12 @@ def _parse_item(raw: dict) -> Item:
     )
 
 
-def load_cases() -> list[Case]:
+def _parse_cases(config: dict) -> tuple[Case, ...]:
     cases = []
-    for raw in load_config().get("cases", []):
+    for raw in config.get("cases", []):
         items = [_parse_item(item) for item in raw.get("items", [])]
         glow = rarity_color(items[-1].rarity) if items else "#e4ae39"
         case_id = raw["id"]
-        # Rương có thể có nexo_id để lấy ảnh từ Pika.
         case_nexo_id = str(raw.get("nexo_id") or "").strip() or None
         cases.append(
             Case(
@@ -152,7 +153,35 @@ def load_cases() -> list[Case]:
                 glow=glow,
             )
         )
-    return cases
+    return tuple(cases)
+
+
+@lru_cache(maxsize=8)
+def _load_cases_cached(
+    path: str, mtime_ns: int, ctime_ns: int, size: int, inode: int
+) -> tuple[Case, ...]:
+    config = json.loads(Path(path).read_text(encoding="utf-8"))
+    return _parse_cases(config)
+
+
+def load_cases() -> list[Case]:
+    path = gacha_file()
+    try:
+        signature = path.stat()
+    except FileNotFoundError:
+        return []
+
+    try:
+        cases = _load_cases_cached(
+            str(path),
+            signature.st_mtime_ns,
+            signature.st_ctime_ns,
+            signature.st_size,
+            signature.st_ino,
+        )
+    except FileNotFoundError:
+        return []
+    return list(deepcopy(cases))
 
 
 def get_case(case_id: str) -> Case | None:

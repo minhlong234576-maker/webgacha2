@@ -208,6 +208,19 @@ def _init(con: sqlite3.Connection) -> None:
             note TEXT NOT NULL DEFAULT '',
             created_at INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS memories (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            player TEXT NOT NULL,
+            storage_name TEXT NOT NULL UNIQUE,
+            mime_type TEXT NOT NULL,
+            media_kind TEXT NOT NULL,
+            caption TEXT NOT NULL DEFAULT '',
+            size_bytes INTEGER NOT NULL,
+            created_at INTEGER NOT NULL,
+            media_data BLOB
+        );
+        CREATE INDEX IF NOT EXISTS idx_memories_player_date
+            ON memories(player, created_at DESC, id DESC);
         CREATE INDEX IF NOT EXISTS idx_pulls_rarity_paid ON pulls(rarity, prize_coin);
         CREATE INDEX IF NOT EXISTS idx_pulls_player_cost ON pulls(player, cost);
         CREATE INDEX IF NOT EXISTS idx_inv_player_val ON inventory(player, status, value DESC, id DESC);
@@ -248,6 +261,12 @@ def _init(con: sqlite3.Connection) -> None:
         # Bảng `contracts` đã bị gỡ khỏi tính năng Hợp đồng — xóa đi cho sạch.
         con.execute("DROP TABLE IF EXISTS contracts")
         con.execute("PRAGMA user_version = 2")
+
+    if user_ver < 3:
+        memory_cols = {row[1] for row in con.execute("PRAGMA table_info(memories)")}
+        if "media_data" not in memory_cols:
+            con.execute("ALTER TABLE memories ADD COLUMN media_data BLOB")
+        con.execute("PRAGMA user_version = 3")
 
     has_stat1 = con.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sqlite_stat1'"
@@ -316,6 +335,115 @@ def row_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
 
 def rows(items: Iterable[sqlite3.Row]) -> list[dict[str, Any]]:
     return [dict(item) for item in items]
+
+
+def create_memory(
+    player: str,
+    storage_name: str,
+    mime_type: str,
+    media_kind: str,
+    caption: str,
+    size_bytes: int,
+    media_source: Any,
+    *,
+    max_count: int,
+    max_total_bytes: int,
+) -> dict[str, Any] | None:
+    """Atomically enforce quota and stream the media into a SQLite BLOB."""
+    size_bytes = int(size_bytes)
+
+    def inner(con: sqlite3.Connection) -> dict[str, Any] | None:
+        usage = con.execute(
+            "SELECT COUNT(*) AS item_count, COALESCE(SUM(size_bytes), 0) AS total_bytes "
+            "FROM memories WHERE player = ?", (player,)
+        ).fetchone()
+        if (int(usage["item_count"]) >= max_count
+                or int(usage["total_bytes"]) + size_bytes > max_total_bytes):
+            return None
+        cur = con.execute(
+            "INSERT INTO memories "
+            "(player, storage_name, mime_type, media_kind, caption, size_bytes, created_at, media_data) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, zeroblob(?))",
+            (player, storage_name, mime_type, media_kind, caption, size_bytes, now(), size_bytes),
+        )
+        memory_id = int(cur.lastrowid)
+        media_source.seek(0)
+        written = 0
+        with con.blobopen("memories", "media_data", memory_id, readonly=False) as blob:
+            while True:
+                chunk = media_source.read(64 * 1024)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if written > size_bytes:
+                    raise ValueError("memory upload exceeded validated size")
+                blob.write(chunk)
+        if written != size_bytes:
+            raise ValueError("memory upload did not match validated size")
+        return row_dict(con.execute(
+            "SELECT id, player, storage_name, mime_type, media_kind, caption, size_bytes, "
+            "created_at, media_data IS NOT NULL AS has_media_blob "
+            "FROM memories WHERE id = ?", (memory_id,)
+        ).fetchone())
+
+    return run(inner)
+
+
+_MEMORY_METADATA_COLUMNS = (
+    "id, player, storage_name, mime_type, media_kind, caption, size_bytes, created_at, "
+    "media_data IS NOT NULL AS has_media_blob"
+)
+
+
+def list_memories(player: str, limit: int = 250) -> list[dict[str, Any]]:
+    limit = max(1, min(250, int(limit)))
+    return run_read(lambda con: rows(con.execute(
+        f"SELECT {_MEMORY_METADATA_COLUMNS} FROM memories WHERE player = ? "
+        "ORDER BY created_at DESC, id DESC LIMIT ?", (player, limit)
+    )))
+
+
+def get_memory(player: str, memory_id: int) -> dict[str, Any] | None:
+    return run_read(lambda con: row_dict(con.execute(
+        f"SELECT {_MEMORY_METADATA_COLUMNS} FROM memories WHERE id = ? AND player = ?",
+        (int(memory_id), player)
+    ).fetchone()))
+
+
+def open_memory_blob(memory_id: int) -> tuple[sqlite3.Connection, sqlite3.Blob]:
+    """Open a stable read snapshot for streaming one media BLOB."""
+    con = sqlite3.connect(
+        str(DB_PATH), timeout=30, check_same_thread=False, isolation_level=None
+    )
+    try:
+        con.execute("PRAGMA query_only=ON")
+        con.execute("BEGIN")
+        exists = con.execute(
+            "SELECT 1 FROM memories WHERE id = ? AND media_data IS NOT NULL", (int(memory_id),)
+        ).fetchone()
+        if exists is None:
+            raise LookupError("memory blob not found")
+        blob = con.blobopen("memories", "media_data", int(memory_id), readonly=True)
+        return con, blob
+    except Exception:
+        if con.in_transaction:
+            con.rollback()
+        con.close()
+        raise
+
+
+def delete_memory(player: str, memory_id: int) -> dict[str, Any] | None:
+    def inner(con: sqlite3.Connection) -> dict[str, Any] | None:
+        row = con.execute(
+            f"SELECT {_MEMORY_METADATA_COLUMNS} FROM memories WHERE id = ? AND player = ?",
+            (int(memory_id), player)
+        ).fetchone()
+        if row is None:
+            return None
+        con.execute("DELETE FROM memories WHERE id = ? AND player = ?", (int(memory_id), player))
+        return dict(row)
+
+    return run(inner)
 
 
 def ensure_wallet(player: str, seed: int = 0, is_bot: bool = False) -> int:

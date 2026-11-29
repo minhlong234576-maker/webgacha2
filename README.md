@@ -18,6 +18,7 @@ và [`HUONG_DAN_DU_AN.md`](HUONG_DAN_DU_AN.md) cho hướng dẫn thiết kế/h
 - **Coinflip Roulette** — 3 phe (Làng x2, Pillager x2, Steve x14), 15s cược / 6s quay / 4s chốt.
 - **Live drop** — dải đồ rơi realtime qua WebSocket-free polling.
 - **Bonus ngày**, **ví web** (`/vi`), **thống kê admin** (`/admin`).
+- **Album kỷ niệm** (`/memories`) — lưu ảnh, GIF và video riêng tư; tối đa 50 MB/tệp, 250 mục và 500 MB/tài khoản.
 - **Hiệu ứng 3D & chuyển cảnh** — nghiêng thẻ theo con trỏ, view transition giữa trang, confetti khi thắng (tôn trọng `prefers-reduced-motion`).
 
 ## Yêu cầu
@@ -39,7 +40,9 @@ copy .env.example .env      # Windows
 Sửa `.env`:
 
 ```dotenv
-SESSION_SECRET=doi-chuoi-nay-thanh-chuoi-ngau-nhien
+# Tao khoa moi bang lenh sau; dan ket qua vao dong SESSION_SECRET ben duoi:
+# python -c "import secrets; print(secrets.token_urlsafe(48))"
+SESSION_SECRET=
 HOST=127.0.0.1
 PORT=8080
 
@@ -143,6 +146,10 @@ JV_TEST_USER=ten JV_TEST_PASS=matkhau python tests/test_live_account_browser.py 
 ## Triển khai
 
 Web rất nhẹ (~50MB RAM) nhưng cần SQLite lâu dài và tiến trình bot nền.
+Kỷ niệm mới được lưu trực tiếp dưới dạng BLOB trong `data/gacha.db` trên máy chạy ứng dụng;
+sao lưu database này để giữ cả tài khoản lẫn ảnh/video. SQLite sẽ tăng kích thước theo media
+(tối đa 500 MB mỗi tài khoản). Mục đã lưu bằng phiên bản cũ vẫn có thể đọc từ `data/memories/`
+hoặc thư mục `GACHA_MEMORIES_DIR` đã cấu hình trước đó.
 Nên dùng **Cloudflare Tunnel** (nếu đã có máy chủ/VPS) hoặc
 **Oracle Cloud Always Free**. Tránh Render/Koyeb (mất file SQLite khi
 restart) và Vercel/Netlify (không chạy được tiến trình nền).
