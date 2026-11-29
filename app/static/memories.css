@@ -119,12 +119,14 @@
 .memory-comment-toggle[aria-expanded="true"] { border-color: hsl(var(--accent-strong) / .55); background: hsl(var(--accent) / .14); color: hsl(var(--accent-strong)); }
 .memory-comments { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--memory-line); }
 .memory-comment-list { display: flex; flex-direction: column; gap: 10px; margin: 0 0 12px; padding: 0; list-style: none; }
+.memory-comment-list[hidden] { display: none; }
 .memory-comment-body { margin: 0 0 3px; color: var(--memory-ink); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
 .memory-comment-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin: 0; color: var(--memory-muted); font-size: 10px; }
 .memory-comment-meta form { display: inline; }
 .memory-comment-meta button { padding: 0; border: 0; background: transparent; color: var(--memory-muted); font: inherit; font-size: 10px; text-decoration: underline; cursor: pointer; }
 .memory-comment-meta button:hover { color: hsl(4 58% 42%); }
 .memory-comment-empty { margin: 0 0 10px; color: var(--memory-muted); font-size: 11px; }
+.memory-comment-empty[hidden] { display: none; }
 .memory-comment-form { display: flex; flex-direction: column; gap: 7px; }
 .memory-comment-form textarea { width: 100%; min-height: 52px; resize: vertical; padding: 8px 10px; border: 1px solid var(--memory-line); border-radius: 10px; background: hsl(var(--surface-base)); color: var(--memory-ink); font: inherit; font-size: 12px; line-height: 1.5; }
 .memory-comment-form textarea:focus-visible { outline: 3px solid hsl(var(--accent) / .28); border-color: hsl(var(--accent-strong)); }

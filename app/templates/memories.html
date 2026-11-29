@@ -125,7 +125,8 @@
   {% endif %}
 </section>
 
-<section class="memory-collection memory-shared-collection" aria-labelledby="shared-title">
+<section class="memory-collection memory-shared-collection" aria-labelledby="shared-title"
+         data-login-name="{{ login_name }}">
   <div class="collection-heading">
     <div>
       <p class="memories-kicker">GÓC CHUNG</p>
@@ -175,10 +176,9 @@
           </button>
         </div>
         <div class="memory-comments" id="comments-{{ memory.id }}" hidden>
-          {% if memory.comments %}
-          <ul class="memory-comment-list">
+          <ul class="memory-comment-list" data-comment-list {% if not memory.comments %}hidden{% endif %}>
             {% for comment in memory.comments %}
-            <li class="memory-comment">
+            <li class="memory-comment" data-comment-id="{{ comment.id }}">
               <p class="memory-comment-body">{{ comment.body }}</p>
               <p class="memory-comment-meta">
                 <span class="memory-owner">{{ comment.player }}</span>
@@ -195,9 +195,7 @@
             </li>
             {% endfor %}
           </ul>
-          {% else %}
-          <p class="memory-comment-empty" data-comment-empty>Chưa có bình luận nào.</p>
-          {% endif %}
+          <p class="memory-comment-empty" data-comment-empty {% if memory.comments %}hidden{% endif %}>Chưa có bình luận nào.</p>
           <form class="memory-comment-form" method="post" action="/api/memories/{{ memory.id }}/comments"
                 data-comment-form="{{ memory.id }}">
             <input type="hidden" name="csrf" value="{{ csrf }}">
@@ -336,6 +334,105 @@
     return data;
   };
 
+  // Tên người đang đăng nhập — để biết bình luận nào của chính mình (được xoá).
+  const collection = document.querySelector(".memory-shared-collection");
+  const loginName = collection ? (collection.dataset.loginName || "") : "";
+
+  const syncCommentCount = (card) => {
+    if (!card) return;
+    const list = card.querySelector("[data-comment-list]");
+    const count = list ? list.querySelectorAll("[data-comment-id]").length : 0;
+    const badge = card.querySelector("[data-comment-count]");
+    if (badge) badge.textContent = String(count);
+    const toggle = card.querySelector("[data-comment-toggle]");
+    if (toggle) toggle.setAttribute("aria-label", "Xem bình luận (" + count + ")");
+    const empty = card.querySelector("[data-comment-empty]");
+    if (empty) empty.hidden = count > 0;
+    if (list) list.hidden = count === 0;
+  };
+
+  // Dựng 1 dòng bình luận bằng DOM API — nội dung từ server đi qua `textContent`
+  // nên không bao giờ được parse thành HTML.
+  const buildComment = (comment, csrfValue) => {
+    const item = document.createElement("li");
+    item.className = "memory-comment";
+    item.dataset.commentId = String(comment.id);
+
+    const body = document.createElement("p");
+    body.className = "memory-comment-body";
+    body.textContent = comment.body || "";
+    item.append(body);
+
+    const meta = document.createElement("p");
+    meta.className = "memory-comment-meta";
+
+    const owner = document.createElement("span");
+    owner.className = "memory-owner";
+    owner.textContent = comment.player || "";
+    meta.append(owner);
+
+    const dot = document.createElement("span");
+    dot.setAttribute("aria-hidden", "true");
+    dot.textContent = "·";
+    meta.append(dot);
+
+    const date = document.createElement("span");
+    date.textContent = comment.created_label || "";
+    meta.append(date);
+
+    if (loginName && comment.player === loginName) {
+      const form = document.createElement("form");
+      form.method = "post";
+      form.action = "/api/memories/comments/" + encodeURIComponent(String(comment.id)) + "/delete";
+      form.setAttribute("data-delete-comment", "");
+      const token = document.createElement("input");
+      token.type = "hidden";
+      token.name = "csrf";
+      token.value = csrfValue || "";
+      const remove = document.createElement("button");
+      remove.type = "submit";
+      remove.textContent = "Xoá";
+      remove.setAttribute("aria-label", "Xoá bình luận của bạn");
+      form.append(token, remove);
+      meta.append(form);
+      form.addEventListener("submit", onDeleteComment);
+    }
+
+    item.append(meta);
+    return item;
+  };
+
+  const appendComment = (commentForm, comment) => {
+    const panel = commentForm.closest(".memory-comments");
+    if (!panel) return;
+    const list = panel.querySelector("[data-comment-list]");
+    if (!list) return;
+    const csrfMeta = document.querySelector('meta[name="csrf"]');
+    list.append(buildComment(comment, csrfMeta ? csrfMeta.content : ""));
+    syncCommentCount(panel.closest(".memory-card"));
+  };
+
+  const onDeleteComment = async (event) => {
+    if (!window.fetch) return;
+    event.preventDefault();
+    const deleteForm = event.currentTarget;
+    if (!window.confirm("Xoá bình luận này?")) return;
+    // Lưu card TRƯỚC khi xoá — sau `remove()` form đã mất khỏi DOM nên
+    // `closest(".memory-card")` sẽ trả null.
+    const card = deleteForm.closest(".memory-card");
+    const button = deleteForm.querySelector("button");
+    if (button) button.disabled = true;
+    try {
+      await postJson(deleteForm.action, new FormData(deleteForm), deleteForm.elements.csrf.value);
+      const item = deleteForm.closest("[data-comment-id]");
+      if (item) item.remove();
+      syncCommentCount(card);
+    } catch (error) {
+      status.textContent = error.message || "Không xoá được bình luận.";
+      if (button) button.disabled = false;
+    }
+  };
+
   document.querySelectorAll("[data-like-memory]").forEach((likeForm) => {
     likeForm.addEventListener("submit", async (event) => {
       if (!window.fetch) return;
@@ -381,29 +478,22 @@
       if (!body) { if (feedback) feedback.textContent = "Viết gì đó đi."; return; }
       const button = commentForm.querySelector("button[type=submit]");
       if (button) button.disabled = true;
+      if (feedback) feedback.textContent = "";
       try {
         const data = await postJson(commentForm.action, new FormData(commentForm), commentForm.elements.csrf.value);
         if (!data) return;
-        window.location.assign("/memories");
+        appendComment(commentForm, data.comment);
+        input.value = "";
       } catch (error) {
         if (feedback) feedback.textContent = error.message || "Kết nối bị gián đoạn. Hãy thử lại.";
+      } finally {
         if (button) button.disabled = false;
       }
     });
   });
 
   document.querySelectorAll("[data-delete-comment]").forEach((deleteForm) => {
-    deleteForm.addEventListener("submit", async (event) => {
-      if (!window.fetch) return;
-      event.preventDefault();
-      if (!window.confirm("Xoá bình luận này?")) return;
-      try {
-        await postJson(deleteForm.action, new FormData(deleteForm), deleteForm.elements.csrf.value);
-        window.location.assign("/memories");
-      } catch (error) {
-        status.textContent = error.message || "Không xoá được bình luận.";
-      }
-    });
+    deleteForm.addEventListener("submit", onDeleteComment);
   });
 
   window.addEventListener("pagehide", () => { if (previewUrl) URL.revokeObjectURL(previewUrl); });
