@@ -162,7 +162,9 @@ html.dark .timer-countdown { color: hsl(var(--accent)); }
   height: 100%;
   width: 100%;
   background: hsl(var(--positive));
-  transition: width 0.15s linear, background-color 0.2s ease;
+  /* KHONG transition `width`: so dem do bang requestAnimationFrame (60fps),
+   * them transition se lam thanh lech ~150ms sau con so. */
+  transition: background-color 0.2s ease;
 }
 
 /* ---------- VIEWPORT DẢI QUAY ---------- */

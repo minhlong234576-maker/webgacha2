@@ -365,6 +365,10 @@ html.dark .landing {
   min-width: 0;
   box-shadow: inset 2px 2px 0 var(--bevel-light), inset -2px -2px 0 var(--bevel-dark);
 }
+.lp-table-wrap:focus-visible {
+  outline: 3px solid hsl(var(--vp-diamond));
+  outline-offset: 3px;
+}
 .lp-table {
   width: 100%;
   border-collapse: collapse;

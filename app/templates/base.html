@@ -23,8 +23,8 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Bungee&family=Chakra+Petch:wght@400;500;600;700&family=Chivo+Mono:wght@500;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/static/style.css?v=20261128">
-  <link rel="stylesheet" href="/static/voxel.css?v=20261128">
+  <link rel="stylesheet" href="/static/style.css?v=20261130">
+  <link rel="stylesheet" href="/static/voxel.css?v=20261130">
   <link rel="stylesheet" href="/static/intro.css">
   <link rel="stylesheet" href="/static/roulette.css">
   <link rel="stylesheet" href="/static/chatbot.css">
@@ -44,22 +44,37 @@
       <nav aria-label="Chính">
         {% set p = request.url.path %}
         {% if player %}
-        <a class="nav-link {% if p == '/gacha' or p.startswith('/case/') %}on{% endif %}" href="/gacha" {% if p == '/gacha' or p.startswith('/case/') %}aria-current="page"{% endif %}>Rương</a>
-        <a class="nav-link {% if p.startswith('/roulette') %}on{% endif %}" href="/roulette" {% if p.startswith('/roulette') %}aria-current="page"{% endif %}>Roulette</a>
-        <a class="nav-link {% if p.startswith('/battles') or p.startswith('/battle/') %}on{% endif %}" href="/battles" {% if p.startswith('/battles') or p.startswith('/battle/') %}aria-current="page"{% endif %}>Battle</a>
-        <a class="nav-link {% if p.startswith('/upgrade') %}on{% endif %}" href="/upgrade" {% if p.startswith('/upgrade') %}aria-current="page"{% endif %}>Nâng cấp</a>
-        <a class="nav-link {% if p.startswith('/bonus') %}on{% endif %}" href="/bonus" {% if p.startswith('/bonus') %}aria-current="page"{% endif %}>Bonus</a>
+        {% set feature_active = p == '/gacha' or p.startswith('/case/') or p.startswith('/roulette') or p.startswith('/battles') or p.startswith('/battle/') or p.startswith('/upgrade') or p.startswith('/bonus') %}
+        <div class="nav-group" data-nav-group>
+          <button id="feature-nav-trigger" class="nav-link nav-group-trigger {% if feature_active %}on{% endif %}" type="button" aria-expanded="false" aria-controls="feature-nav-menu" data-nav-trigger>
+            Nổ hũ <span class="nav-chevron" aria-hidden="true"></span>
+          </button>
+          <ul id="feature-nav-menu" class="nav-group-menu" data-nav-menu hidden>
+            <li><a class="nav-link {% if p == '/gacha' or p.startswith('/case/') %}on{% endif %}" href="/gacha" {% if p == '/gacha' or p.startswith('/case/') %}aria-current="page"{% endif %}>Rương</a></li>
+            <li><a class="nav-link {% if p.startswith('/roulette') %}on{% endif %}" href="/roulette" {% if p.startswith('/roulette') %}aria-current="page"{% endif %}>Roulette</a></li>
+            <li><a class="nav-link {% if p.startswith('/battles') or p.startswith('/battle/') %}on{% endif %}" href="/battles" {% if p.startswith('/battles') or p.startswith('/battle/') %}aria-current="page"{% endif %}>Battle</a></li>
+            <li><a class="nav-link {% if p.startswith('/upgrade') %}on{% endif %}" href="/upgrade" {% if p.startswith('/upgrade') %}aria-current="page"{% endif %}>Nâng cấp</a></li>
+            <li><a class="nav-link {% if p.startswith('/bonus') %}on{% endif %}" href="/bonus" {% if p.startswith('/bonus') %}aria-current="page"{% endif %}>Bonus</a></li>
+          </ul>
+        </div>
         <a class="nav-link {% if p.startswith('/memories') %}on{% endif %}" href="/memories" {% if p.startswith('/memories') %}aria-current="page"{% endif %}>Kỷ niệm</a>
         <a class="nav-link {% if p.startswith('/inventory') %}on{% endif %}" href="/inventory" {% if p.startswith('/inventory') %}aria-current="page"{% endif %}>Túi đồ{% if held %} <span class="held-badge">{{ held }}</span>{% endif %}</a>
         {% if is_admin %}<a class="nav-link {% if p.startswith('/admin') %}on{% endif %}" href="/admin" {% if p.startswith('/admin') %}aria-current="page"{% endif %}>Admin</a>{% endif %}
         {% else %}
         {# Khách chưa đăng nhập: mọi chức năng đều cần đăng nhập. Menu vẫn
            hiện để khách biết web có gì, nhưng bấm vào sẽ đưa tới trang đăng nhập. #}
-        <a class="nav-link is-locked {% if p == '/gacha' or p.startswith('/case/') %}on{% endif %}" href="/login?next=/gacha" title="Cần đăng nhập để dùng">Rương</a>
-        <a class="nav-link is-locked {% if p.startswith('/roulette') %}on{% endif %}" href="/login?next=/roulette" title="Cần đăng nhập để dùng">Roulette</a>
-        <a class="nav-link is-locked {% if p.startswith('/battles') or p.startswith('/battle/') %}on{% endif %}" href="/login?next=/battles" title="Cần đăng nhập để dùng">Battle</a>
-        <a class="nav-link is-locked {% if p.startswith('/upgrade') %}on{% endif %}" href="/login?next=/upgrade" title="Cần đăng nhập để dùng">Nâng cấp</a>
-        <a class="nav-link is-locked {% if p.startswith('/bonus') %}on{% endif %}" href="/login?next=/bonus" title="Cần đăng nhập để dùng">Bonus</a>
+        <div class="nav-group" data-nav-group>
+          <button id="feature-nav-trigger" class="nav-link nav-group-trigger is-locked {% if p == '/gacha' or p.startswith('/case/') or p.startswith('/roulette') or p.startswith('/battles') or p.startswith('/battle/') or p.startswith('/upgrade') or p.startswith('/bonus') %}on{% endif %}" type="button" aria-expanded="false" aria-controls="feature-nav-menu" aria-label="Nổ hũ — cần đăng nhập để dùng" data-nav-trigger>
+            Nổ hũ <span class="nav-chevron" aria-hidden="true"></span>
+          </button>
+          <ul id="feature-nav-menu" class="nav-group-menu" data-nav-menu hidden>
+            <li><a class="nav-link is-locked" href="/login?next=/gacha" title="Cần đăng nhập để dùng">Rương</a></li>
+            <li><a class="nav-link is-locked" href="/login?next=/roulette" title="Cần đăng nhập để dùng">Roulette</a></li>
+            <li><a class="nav-link is-locked" href="/login?next=/battles" title="Cần đăng nhập để dùng">Battle</a></li>
+            <li><a class="nav-link is-locked" href="/login?next=/upgrade" title="Cần đăng nhập để dùng">Nâng cấp</a></li>
+            <li><a class="nav-link is-locked" href="/login?next=/bonus" title="Cần đăng nhập để dùng">Bonus</a></li>
+          </ul>
+        </div>
         <a class="nav-link is-locked {% if p.startswith('/memories') %}on{% endif %}" href="/login?next=/memories" title="Cần đăng nhập để dùng">Kỷ niệm</a>
         {% endif %}
       </nav>
@@ -103,6 +118,7 @@
       <span class="live-dot"><i></i> Provably recorded</span>
     </div>
   </footer>
+  <script src="/static/site-nav.js?v=20261130" defer></script>
   <script src="/static/live.js?v=20261128"></script>
   <script src="/static/balance.js"></script>
   <script src="/static/intro.js"></script>

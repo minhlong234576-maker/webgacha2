@@ -118,9 +118,25 @@ async def main():
         print()
         print("=== 5. MENU HIEN THI DUNG ===")
         await page.goto(f"{BASE}/gacha", wait_until="load")
-        nav_text = await page.inner_text("header nav")
+        trigger = page.locator("#feature-nav-trigger")
+        direct_feature_links = page.locator(
+            "header nav > a.nav-link[href='/gacha'], "
+            "header nav > a.nav-link[href='/roulette'], "
+            "header nav > a.nav-link[href='/battles'], "
+            "header nav > a.nav-link[href='/upgrade'], "
+            "header nav > a.nav-link[href='/bonus']",
+        )
+        check("5 chuc nang chi con 1 muc Nổ hũ tren nav", await direct_feature_links.count() == 0
+              and "Nổ hũ" in (await trigger.inner_text()))
+        check("menu nhom bat dau dong", await trigger.get_attribute("aria-expanded") == "false")
+        await trigger.click()
+        check("bam Nổ hũ mo submenu", await page.locator("#feature-nav-menu").is_visible())
+        nav_text = await page.locator("#feature-nav-menu").inner_text()
         for want in ["Rương", "Roulette", "Battle", "Nâng cấp", "Bonus"]:
             check(f"menu co '{want}'", want in nav_text)
+        await page.keyboard.press("Escape")
+        check("Escape dong submenu va tra focus", await page.locator("#feature-nav-menu").is_hidden()
+              and await trigger.evaluate("e => document.activeElement === e"))
 
         print()
         print("=== 6. LANDING PAGE ===")

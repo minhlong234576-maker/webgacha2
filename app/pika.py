@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import random
 import re
 import time
 from typing import Any
@@ -22,6 +24,28 @@ from .gacha import give_command, nexo_give_command, take_command
 
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,32}$")
 _cached_server: str | None = None
+log = logging.getLogger("jellyvale.pika")
+
+# PikaMC (hub.pikamc.vn) ap rate limit tren API key: tra HTTP 429 khi tao
+# qua nhieu request trong thoi gian ngan. App nay co nhieu vong lap nen
+# (liveplayers 20s, bank 20s, admins 60s, texture 300s) + request truc tiep
+# tu nguoi choi (login, gacha, rut tien) -> de vuot limit.
+#
+# Hai co che bao ve:
+#   1. `_rate_lock` + `_next_slot`: chi cho phep MOT request PikaMC moi mot
+#      khoang `MIN_INTERVAL` giay. Moi request phai cho slot cua no.
+#   2. `_request`: retry tu dong khi gap 429 / loi mang, voi backoff.
+#
+# Khong throttle thi PikaMC chan IP va moi request deu fail -> nguoi choi
+# thay "khong doc duoc du lieu PikaMC" (login?error=pika) trong khi API van
+# con kiem tra duoc tren may.
+MIN_INTERVAL = 0.7
+_rate_lock = asyncio.Lock()
+_next_slot = 0.0
+
+# So lan retry toi da cho 429. Backoff: 0.8s, 1.6s, 3.2s (+ jitter).
+MAX_RETRIES = 3
+RETRY_BACKOFF = 0.8
 
 # Khoá theo từng người chơi. `eco_take` là chuỗi đọc-số-dư → kiểm tra → gửi
 # lệnh: nếu 2 request cùng chạy, cả hai đều đọc số dư cũ, cả hai đều thấy
@@ -48,25 +72,154 @@ def _player_lock(username: str) -> asyncio.Lock:
 # mỗi lần gọi nghĩa là mỗi lần đều phải bắt tay TLS và mở socket mới —
 # tốn ~100ms mỗi request. Client dùng chung giữ kết nối sống, các request
 # sau chỉ mất vài mili-giây.
+#
+# TIMEOUT: dat MOT LAN khi tao client. Truoc day moi ham truyen timeout
+# rieng theo tung loai request nhung client duoc dung chung -> chi ham dau
+# tien co hieu luc, cac timeout sau bi bo qua. Bay gio moi request truyen
+# timeout qua `httpx` (`request(..., timeout=...)`) de no luong dung.
 _client: httpx.AsyncClient | None = None
 
+# Timeout mac dinh cho client dung chung. Request nao can nhanh hon se tu
+# truyen `timeout=` rieng khi goi.
+DEFAULT_TIMEOUT = 20.0
 
-def get_client(timeout: float = 20.0) -> httpx.AsyncClient:
+
+def get_client() -> httpx.AsyncClient:
     global _client
     if _client is None or _client.is_closed:
         _client = httpx.AsyncClient(
-            timeout=timeout,
+            timeout=DEFAULT_TIMEOUT,
             limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
         )
     return _client
 
 
 async def close_client() -> None:
-    """Đóng client HTTP dùng chung (gọi khi app tắt)."""
+    """Dong client HTTP dung chung (goi khi app tat)."""
     global _client
     if _client is not None and not _client.is_closed:
         await _client.aclose()
     _client = None
+
+
+async def _acquire_slot() -> None:
+    """Cho request PikaMC moi mot slot, cach nhau it nhat MIN_INTERVAL giay.
+
+    PikaMC chan bang 429 khi tao qua nhieu request trong thoi gian ngan. Cho
+    moi request mot slot (nhieu request se xep hang) giu duoc muc request/giay
+    duoi nguong ma PikaMC chap nhan, thay vi de vuot roi ca loat bi chan.
+
+    Day la co bao ve DUY NHAT o cap "toan he thong": moi request — ke ca request
+    doc cua nguoi choi dang nhap — deu phai xep hang. Nho vay PikaMC it khi
+    tra 429 va khong can cooldown toan cuc (xem `_request`).
+    """
+    global _next_slot
+    async with _rate_lock:
+        now = time.monotonic()
+        start = max(now, _next_slot)
+        _next_slot = start + MIN_INTERVAL
+        wait = start - now
+    if wait > 0:
+        await asyncio.sleep(wait)
+
+
+def _is_idempotent(method: str) -> bool:
+    """True neu method co thể gui lai ma khong lam doi trang thai server.
+
+    Chi `GET` la idempotent trong API PikaMC. `POST` thi KHONG:
+      - `POST /command` gui lenh console (`eco give`, `eco take`, `nexo give`)
+        -> gui lai = nguoi choi bi cong/tru tien HAI LAN, mat vat pham that.
+      - `POST /files/sqlite-query` doc du lieu -> doc lai cung an toan, nhung
+        van phai kiem tra `read_only` de khong bao gio ghi vao DB server.
+    """
+    return method.upper() == "GET"
+
+
+def _endpoint_label(url: str) -> str:
+    """Ten ngan gon cua endpoint PikaMC de ghi log.
+
+    `.../servers/<uuid>/files/contents` -> `files/contents`. Giu lai 2 doan
+    cuoi de log doc duoc, thay vi chi `contents` (khong phan biet duoc với
+    `files/list` hay `files/sqlite-query`).
+    """
+    tail = url.rstrip("/").rsplit("/", 2)
+    if len(tail) >= 2:
+        return f"{tail[-2]}/{tail[-1]}"
+    return url
+
+
+async def _request(
+    method: str,
+    url: str,
+    *,
+    timeout: float = 25.0,
+    attempts: int = MAX_RETRIES + 1,
+    retry: bool | None = None,
+    **kwargs: Any,
+) -> httpx.Response:
+    """Goi API PikaMC co throttle + retry khi gap 429 hoac loi mang.
+
+    `retry` quyet dinh co thu lai hay khong:
+      - `None` (mac dinh): tu quyet dinh theo method — chi GET moi retry.
+      - `True`: ep retry (chi dung cho read-only POST nhu `sqlite_query`).
+      - `False`: khong retry bao gio (dung cho lenh console khong idempotent).
+
+    Retry CHI an toan khi thao tac idempotent. Lenh console `eco give` KHONG
+    idempotent: neu PikaMC da chay lenh nhung response bi mat, thu lai se
+    cong/tru tien nguoi choi hai lan.
+
+    KHONG dung cooldown toan cuc khi gap 429. Truoc day 429 se khoan 5s cho
+    TAT CA request — ke ca `/login` cua nguoi choi khac, chi vi mot nguoi
+    spam. Bay gio ha lan bang `MIN_INTERVAL` (mọi request xep hang cach nhau
+    0.7s) + backoff rieng cho request bi chan: vua dung duoc rate limit, vua
+    khong chan nguoi choi lao.
+    """
+    if retry is None:
+        retry = _is_idempotent(method)
+    if not retry:
+        attempts = 1
+
+    last_error: Exception | None = None
+    for attempt in range(attempts):
+        await _acquire_slot()
+        try:
+            # Timeout truyen PER-REQUEST: client dung chung co timeout mac
+            # dinh, truyen lai o day dam bao hanh dung cho tung loai request.
+            response = await get_client().request(
+                method, url, timeout=timeout, **kwargs
+            )
+        except (httpx.TimeoutException, httpx.TransportError) as exc:
+            last_error = exc
+            if attempt + 1 >= attempts:
+                break
+            delay = RETRY_BACKOFF * (2**attempt) + random.uniform(0, 0.3)
+            log.warning(
+                "PikaMC %s %s loi mang (%s), thu lai lan %d",
+                method,
+                _endpoint_label(url),
+                type(exc).__name__,
+                attempt + 1,
+            )
+            await asyncio.sleep(delay)
+            continue
+        if response.status_code == 429:
+            delay = RETRY_BACKOFF * (2**attempt) + random.uniform(0, 0.3)
+            if attempt + 1 < attempts:
+                log.warning(
+                    "PikaMC %s %s bi 429, cho %.1fs roi thu lai",
+                    method,
+                    _endpoint_label(url),
+                    delay,
+                )
+                await asyncio.sleep(delay)
+                continue
+        return response
+    if last_error is not None:
+        raise HTTPException(
+            status_code=503,
+            detail=f"PikaMC khong phan hoi ({type(last_error).__name__})",
+        ) from last_error
+    raise HTTPException(status_code=503, detail="PikaMC khong phan hoi")
 
 
 def _headers() -> dict[str, str]:
@@ -127,7 +280,7 @@ async def list_servers() -> list[dict[str, str]]:
         "scope": "owned",
         "sort": "created",
     }
-    response = await get_client().get(url, headers=_headers(), params=params)
+    response = await _request("GET", url, timeout=20.0, headers=_headers(), params=params)
     if response.status_code == 401:
         raise HTTPException(status_code=503, detail="API key PikaMC khong hop le")
     if response.status_code >= 400:
@@ -146,7 +299,7 @@ async def list_servers() -> list[dict[str, str]]:
 
 async def get_server(server_id: str) -> dict[str, str]:
     url = f"{PIKA_BASE_URL}/api/client/servers/{server_id}"
-    response = await get_client().get(url, headers=_headers())
+    response = await _request("GET", url, timeout=20.0, headers=_headers())
     if response.status_code == 401:
         raise HTTPException(status_code=503, detail="API key PikaMC khong hop le")
     if response.status_code == 403:
@@ -187,8 +340,15 @@ async def sqlite_query(file_path: str, query: str, rows: int = 5) -> list[dict[s
         "rows": rows,
         "read_only": True,
     }
-    response = await get_client(timeout=25.0).post(
-        url, headers=_headers(), json=body
+    response = await _request(
+        "POST",
+        url,
+        timeout=25.0,
+        headers=_headers(),
+        json=body,
+        # `sqlite-query` chi DOC (`read_only=True` trong body) -> gui lai
+        # khong lam doi gi, nen duoc retry khi gap 429/lien mach.
+        retry=True,
     )
     if response.status_code == 404:
         raise HTTPException(status_code=503, detail=f"Khong tim thay file tren PikaMC: {file_path}")
@@ -206,8 +366,8 @@ async def read_file(file_path: str) -> str | None:
     """Đọc nội dung một file trên server (trả về None nếu không tồn tại)."""
     server = await resolve_server_uuid()
     url = f"{PIKA_BASE_URL}/api/client/servers/{server}/files/contents"
-    response = await get_client(timeout=25.0).get(
-        url, headers=_headers(), params={"file": file_path}
+    response = await _request(
+        "GET", url, timeout=25.0, headers=_headers(), params={"file": file_path}
     )
     if response.status_code in (403, 404):
         return None
@@ -234,8 +394,10 @@ async def list_dir(directory: str = "") -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     page = 1
     while True:
-        response = await get_client(timeout=30.0).get(
+        response = await _request(
+            "GET",
             url,
+            timeout=30.0,
             headers=_headers(),
             params={"directory": directory, "per_page": 100, "page": page},
         )
@@ -265,8 +427,8 @@ async def read_binary(file_path: str) -> tuple[bytes, str] | None:
     """
     server = await resolve_server_uuid()
     url = f"{PIKA_BASE_URL}/api/client/servers/{server}/files/contents"
-    response = await get_client(timeout=30.0).get(
-        url, headers=_headers(), params={"file": file_path}
+    response = await _request(
+        "GET", url, timeout=30.0, headers=_headers(), params={"file": file_path}
     )
     if response.status_code in (403, 404):
         return None
@@ -334,10 +496,23 @@ async def find_authme_user(username: str) -> dict[str, Any] | None:
 
 
 async def send_command(command: str) -> None:
+    """Gui mot lenh console Minecraft (khong retry — xem `_request`).
+
+    KHONG BAO GIO retry lenh console. Lenh `eco give` / `eco take` /
+    `nexo give` KHONG idempotent: neu PikaMC da chay lenh tren server nhung
+    response bi mat (timeout / reset ket noi), thu lai se cong hoac tru tien
+    nguoi choi HAI LAN. Do do `retry=False` — neu that bai, bao loi de caller
+    (da co logic refund) xu ly.
+    """
     server = await resolve_server_uuid()
     url = f"{PIKA_BASE_URL}/api/client/servers/{server}/command"
-    response = await get_client().post(
-        url, headers=_headers(), json={"command": command}
+    response = await _request(
+        "POST",
+        url,
+        timeout=25.0,
+        headers=_headers(),
+        json={"command": command},
+        retry=False,
     )
     if response.status_code == 403:
         raise HTTPException(

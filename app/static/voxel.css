@@ -486,6 +486,51 @@ input[type="checkbox"], input[type="radio"] {
   outline: 3px solid hsl(var(--accent));
   outline-offset: -3px;
 }
+.nav-group { position: relative; }
+.nav-group-trigger {
+  appearance: none;
+  background: transparent;
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+  gap: 8px;
+  min-height: 44px;
+}
+.nav-chevron {
+  inline-size: 7px;
+  block-size: 7px;
+  border-inline-end: 2px solid currentColor;
+  border-block-end: 2px solid currentColor;
+  transform: translateY(-2px) rotate(45deg);
+}
+.nav-group-trigger[aria-expanded="true"] .nav-chevron {
+  transform: translateY(2px) rotate(225deg);
+}
+.nav-group-menu {
+  position: absolute;
+  inset-block-start: calc(100% + 4px);
+  inset-inline-start: 0;
+  z-index: 50;
+  display: grid;
+  gap: 2px;
+  min-inline-size: 11rem;
+  max-inline-size: min(18rem, calc(100vw - 32px));
+  max-block-size: min(70dvh, 26rem);
+  overflow: auto;
+  margin: 0;
+  padding: 6px;
+  list-style: none;
+  border: 2px solid hsl(var(--border-strong));
+  background: hsl(var(--surface-raised));
+  box-shadow: 4px 4px 0 var(--bevel-dark);
+}
+.nav-group-menu[hidden] { display: none; }
+.nav-group-menu .nav-link {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-height: 44px;
+}
 .held-badge {
   background: hsl(var(--accent));
   color: hsl(var(--text-invert));

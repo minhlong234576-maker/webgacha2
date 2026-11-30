@@ -27,9 +27,9 @@ from playwright.async_api import async_playwright  # noqa: E402
 PORT = sys.argv[1] if len(sys.argv) > 1 else "8080"
 BASE = f"http://127.0.0.1:{PORT}"
 
-# Tai khoan test — mat khau doc tu AuthMe (khong hard-code hash)
-TEST_USER = "trez1724"
-TEST_PASS = "12345678"
+# Tài khoản live chỉ lấy từ môi trường/.env, không lưu thông tin đăng nhập trong mã nguồn.
+TEST_USER = os.environ.get("JV_TEST_USER")
+TEST_PASS = os.environ.get("JV_TEST_PASS")
 
 FAILS = []
 PASSES = 0
@@ -64,6 +64,10 @@ async def read_session(ctx):
 
 
 async def main():
+    if not TEST_USER or not TEST_PASS:
+        print("Set JV_TEST_USER and JV_TEST_PASS in the environment or .env to run this live-account test.")
+        sys.exit(2)
+
     async with async_playwright() as pw:
         browser = await pw.chromium.launch(headless=True)
         ctx = await browser.new_context(viewport={"width": 1400, "height": 950})

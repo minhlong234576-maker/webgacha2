@@ -32,7 +32,7 @@
         <span id="round-state-badge" class="state-badge badge-betting">ĐANG NHẬN CƯỢC</span>
       </div>
       <div class="status-center">
-        <span id="timer-text" class="timer-countdown">15.0s</span>
+        <span id="timer-text" class="timer-countdown">--</span>
       </div>
       <div class="status-right">
         <span class="fair-hash" title="SHA-256 Commit của vòng: {{ roulette_state.hash_commit }}">
@@ -169,6 +169,78 @@
   let isRollingAnim = false;
   let currentRoundId = INITIAL_STATE.round_id;
   let userBalance = {{ money if money else 0 }};
+
+  /* DEM NGUOC PHA — chay bang requestAnimationFrame de so dem lien tuc
+   * thay vi nhay 0,9s moi lan poll.
+   *
+   * Server gui `phase_start_time` + `phase_end_time` (epoch giay theo dong ho
+   * server) va `server_time` (gioi server tai luc goi). Client tinh
+   * `clockSkew` de uoc luong "bay gio theo dong ho server", roi dem nguoc tu
+   * `phase_end_time`. Nho vay so dem khong phu thuoc may chay co dung nhip voi
+   * server, va khong nhay theo chu ky poll.
+   */
+  let clockSkew = 0;
+  let phaseEnd = 0;
+  let phaseDuration = 0;
+  let countdownRaf = 0;
+  let phaseLabel = "";   // chu thay the so dem (vd "Dang quay...")
+
+  function serverNow() {
+    return Date.now() / 1000 + clockSkew;
+  }
+
+  /* Dong bo dong ho may client voi dong ho server.
+   *
+   * `server_time` la gio server TAI LUC response duoc tao. No duoc ve may
+   * client sau mot do tr `rtt`, nen `server_time - Date.now()` sai mot
+   * `rtt` (dong hieu sang dong hieu mui). Dung DIEM GIUA cua request/response
+   * (`(t0 + t1) / 2`) de uoc luong: doi xung hai chiều thi diem giua chinh
+   * la thoi diem server da sinh response -> bo het sai so do tr.
+   */
+  function syncClock(serverTime, t0, t1) {
+    if (typeof serverTime !== "number" || !Number.isFinite(serverTime)) return;
+    const mid = t0 + (t1 - t0) / 2;
+    clockSkew = serverTime - mid / 1000;
+  }
+
+  function renderCountdown() {
+    if (!phaseEnd) return;
+    const now = serverNow();
+    const left = Math.max(0, phaseEnd - now);
+    const total = phaseDuration > 0 ? phaseDuration : 1;
+
+    // Thanh tien do = phan con lai cua pha (chay tu 100% ve 0%).
+    const pct = Math.max(0, Math.min(100, (left / total) * 100));
+    progressBarEl.style.width = pct + "%";
+
+    if (phaseLabel) {
+      timerTextEl.textContent = phaseLabel;
+    } else if (left > 0.05) {
+      timerTextEl.textContent = left.toFixed(1) + "s";
+    } else {
+      // Pha da het: hien "0.0s" thay vi giu nguyen gia tri cu (hien thi
+      // "12.4s" trong khi pha thuc te da ket thuc la gay nhi sai).
+      timerTextEl.textContent = "0.0s";
+    }
+  }
+
+  function startCountdown() {
+    if (countdownRaf) return;
+    const tick = () => {
+      countdownRaf = requestAnimationFrame(tick);
+      renderCountdown();
+    };
+    countdownRaf = requestAnimationFrame(tick);
+  }
+
+  /* Khi nguoi choi chuyen tab khac, trinh duyet tam dung rAF -> dem nguoc
+   * bi dung lai. Khi quay lai tab, dong bo lai ngay tu server (pollState)
+   * va render lai khung hinh hien tai. */
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) {
+      pollState();
+    }
+  });
 
   // 1. Tạo HTML cho 1 ô thẻ của dải roulette
   function createSlotTileHtml(slot, index) {
@@ -360,26 +432,35 @@
       roundBadgeEl.className = "state-badge badge-betting";
       roundBadgeEl.textContent = "ĐANG NHẬN CƯỢC";
       enableBetButtons(true);
-      timerTextEl.textContent = nextState.time_left.toFixed(1) + "s";
-      const pct = Math.max(0, Math.min(100, (nextState.time_left / nextState.total_phase_time) * 100));
-      progressBarEl.style.width = pct + "%";
+      // Đồng bộ đồng hồ với server rồi đếm nguốc bằng rAF.
+      phaseEnd = nextState.phase_end_time ?? 0;
+      phaseDuration = nextState.total_phase_time || 0;
+      phaseLabel = "";
       progressBarEl.style.background = "#10b981";
+      startCountdown();
+      renderCountdown();
     } else if (nextState.status === "ROLLING") {
       enableBetButtons(false);
-      timerTextEl.textContent = "Đang quay...";
-      progressBarEl.style.width = "100%";
+      phaseEnd = nextState.phase_end_time ?? 0;
+      phaseDuration = nextState.total_phase_time || 0;
+      phaseLabel = "Đang quay...";
       progressBarEl.style.background = "#06b6d4";
+      startCountdown();
+      renderCountdown();
       if (!isRollingAnim && nextState.winning_slot !== null && nextState.winning_slot !== undefined) {
         animateRoll(nextState.winning_slot);
       }
     } else if (nextState.status === "SETTLED") {
       enableBetButtons(false);
+      phaseEnd = nextState.phase_end_time ?? 0;
+      phaseDuration = nextState.total_phase_time || 0;
+      phaseLabel = "Trả thưởng";
       roundBadgeEl.className = "state-badge badge-settled";
       const sideName = nextState.winning_side === "steve" ? "STEVE (14X)" : (nextState.winning_side === "village" ? "NGÔI LÀNG (2X)" : "PILLAGER (2X)");
       roundBadgeEl.textContent = `KẾT QUẢ: ${sideName}`;
-      timerTextEl.textContent = "Trả thưởng";
-      progressBarEl.style.width = "100%";
       progressBarEl.style.background = "#f59e0b";
+      startCountdown();
+      renderCountdown();
       highlightWinningTile(nextState.winning_slot);
     }
 
@@ -397,10 +478,15 @@
 
   // 7. Polling liên tục mỗi 900ms
   async function pollState() {
+    const t0 = Date.now();
     try {
       const res = await fetch("/api/roulette/state");
+      const t1 = Date.now();
       if (res.ok) {
         const data = await res.json();
+        // Đồng bộ đồng hồ TRƯỚC khi áp trạng thái, để đếm ngược không lệch
+        // theo độ trễ mạng (đặc biệt qua Cloudflare Tunnel).
+        syncClock(data.server_time, t0, t1);
         applyState(data);
       }
     } catch (e) {
@@ -497,6 +583,10 @@
   } else {
     snapToSlot(0, 0);
   }
+  // `INITIAL_STATE` duoc render san tren server nen khong co `t0`/`t1` cua
+  // mot request that. Dung thoi diem server + do lech uoc luong ban dau; lan
+  // poll dau tien se dong bo chinh xac hon.
+  syncClock(localState.server_time, Date.now(), Date.now());
   applyState(localState);
 
   // Kích hoạt chu kỳ polling

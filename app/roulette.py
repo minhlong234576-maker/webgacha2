@@ -102,20 +102,35 @@ BETTING_SECONDS = 50.0  # 50s nhận cược + 6s quay + 4s trả thưởng = tr
 ROLLING_SECONDS = 6.0   # 6s hiệu ứng dải roulette xoay trượt
 SETTLED_SECONDS = 4.0   # 4s hiển thị kết quả và thưởng
 
+# Thời lượng chuẩn của từng pha (dùng cho vòng lặp và test). Pha có thể bị
+# kéo dài thực tế — `total_phase_time` trong `get_state()` luôn trả về
+# thời lượng THỰC (mốc kết thúc - mốc bắt đầu) nên client không bị lệch.
+PHASE_DURATION = {
+    STATUS_BETTING: BETTING_SECONDS,
+    STATUS_ROLLING: ROLLING_SECONDS,
+    STATUS_SETTLED: SETTLED_SECONDS,
+}
+
 class RouletteManager:
     def __init__(self):
         self.round_id = 1
         self.status = STATUS_BETTING
         self.phase_start_time = time.time()
         self.phase_end_time = self.phase_start_time + BETTING_SECONDS
-        
+
+        # Moc thoi gian MONOTONIC cua pha hien tai. Dung `time.monotonic()`
+        # de do dem khong bi anh huong khi dong ho may nguoi choi doi (DST,
+        # doi gio thu cong) hoac server doi ngay giay he thong.
+        self._phase_mono_start = time.monotonic()
+        self._phase_mono_end = self._phase_mono_start + BETTING_SECONDS
+
         # Bets hiện tại: { "village": [...], "steve": [...], "pillager": [...] }
         self.bets: dict[str, list[dict]] = {
             SIDE_VILLAGE: [],
             SIDE_STEVE: [],
             SIDE_PILLAGER: [],
         }
-        
+
         # Outcome của vòng quay hiện tại
         self.winning_slot = 0
         self.winning_side = SIDE_STEVE
@@ -124,6 +139,13 @@ class RouletteManager:
         
         # Lịch sử 100 vòng gần nhất
         self.history: list[dict] = []
+
+        # Tra thuong Coin that cua vong vua ket toan, chay NE BEN (task nen)
+        # de khong lam pha SETTLED va dong ho cua client bi treo.
+        # `[(ten_nguoi_choi, so_tien_cuoc)]` + multiplier cua vong do.
+        self._pending_payouts: list[tuple[str, int]] = []
+        self._pending_multiplier: float = 1.0
+        self._payout_task: asyncio.Task | None = None
         self._init_mock_history()
         self._task: asyncio.Task | None = None
         self._lock = asyncio.Lock()
@@ -153,15 +175,89 @@ class RouletteManager:
         if self._task is None or self._task.done():
             self._task = asyncio.create_task(self._run_loop())
 
+    def begin_phase(self, status: str, duration: float) -> None:
+        """Bat dau pha moi: dat moc thoi gian epoch (cho client) va monotonic.
+
+        `phase_start_time` / `phase_end_time` la epoch giay theo dong ho server
+        — client dung chung mot moc de dong bo dong ho cua may nguoi choi.
+        `_phase_mono_start` / `_phase_mono_end` la moc monotonic phuc vu viec
+        dem ben trong server (khong bao gio bi "nhay" khi he thong doi gio).
+
+        Luon set CA HAI moc cung luc — `time_left()` doc monotonic, client doc
+        epoch. Neu chi set mot moc, hai ben se lech nhau.
+        """
+        now = time.time()
+        self.status = status
+        self.phase_start_time = now
+        self.phase_end_time = now + duration
+        mono = time.monotonic()
+        self._phase_mono_start = mono
+        self._phase_mono_end = mono + duration
+
+    def time_left(self) -> float:
+        """So giay con lai cua pha hien tai (>= 0), do bang dong ho monotonic."""
+        return max(0.0, self._phase_mono_end - time.monotonic())
+
+    def extend_phase(self, seconds: float) -> None:
+        """Keo dai moc het cua pha hien tai (phai > 0).
+
+        Dung khi pha hien tai con viec chua xong chay lau hon du kien — vi du
+        tra thuong Coin that qua PikaMC co the mat 10-20s. Keo dai ca moc epoch
+        (`phase_end_time`) va moc monotonic (`_phase_mono_end`) cung mot luong
+        de dong ho cua client va dem noi bo luon khop nhau.
+        """
+        if seconds <= 0:
+            return
+        self.phase_end_time += seconds
+        self._phase_mono_end += seconds
+
+    def _start_payout(self) -> None:
+        """Tra thuong Coin that cho nguoi choi thang, chay NE BEN trong.
+
+        `bank.give()` goi PikaMC console — moi lenh can vai giay, ca loai co
+        the mat 10-20s. Neu tra thuong chay TRONG pha SETTLED (keo du pha da
+        "het"), dong ho cua client dinh o "0.0s" suot 10-20s va vong moi bat
+        dau muon — nguoi choi thay web bị treo.
+
+        Giai phap: tra thuong chay SONG SONG voi vong quay (task nen), pha
+        SETTLED giu nguyen 4s nên dong ho luon chay deu. Danh sach nguoi thang
+        va so tien được CHOT LAI luc ket toan nen khong bao gio cong nham
+        sang vong sau.
+        """
+        pending = self._pending_payouts
+        if not pending:
+            return
+        self._pending_payouts = []
+        task = asyncio.create_task(self._pay_pending(pending, self._pending_multiplier))
+        # Giu reference de task khong bi GC — khong giu thì asyncio có thể
+        # hủy task chưa xong khi không còn ai tham chiếu.
+        self._payout_task = task
+
+    async def _pay_pending(self, pending: list[tuple[str, int]], multiplier: float) -> None:
+        """Cộng Coin in-game cho danh sách nguoi choi thang (ngoài khoá).
+
+        `multiplier` truyen vao co dinh theo vong — doc tu `self` se bi sai
+        neu vong sau da ket toan va ghi de gia tri.
+
+        Mỗi lỗi được nuốt và ghi log: không thể hoàn tác vòng quay đã quay,
+        người chơi có thể báo admin.
+        """
+        for player, amount in pending:
+            payout = int(amount * multiplier)
+            if payout <= 0:
+                continue
+            try:
+                await bank.give(player, payout)
+            except (MoneyError, HTTPException) as exc:
+                log.warning("Roulette payout lỗi cho %s: %s", player, exc)
+
     async def _run_loop(self):
         log.info("Khởi động vòng lặp Roulette CSGOEmpire...")
         while True:
             try:
                 # 1. PHA CƯỢC (BETTING)
                 async with self._lock:
-                    self.status = STATUS_BETTING
-                    self.phase_start_time = time.time()
-                    self.phase_end_time = self.phase_start_time + BETTING_SECONDS
+                    self.begin_phase(STATUS_BETTING, BETTING_SECONDS)
                     self.bets = {SIDE_VILLAGE: [], SIDE_STEVE: [], SIDE_PILLAGER: []}
                     self.server_seed = hashlib.sha256(f"seed_{self.round_id}_{time.time()}".encode()).hexdigest()
                     self.hash_commit = hashlib.sha256(self.server_seed.encode()).hexdigest()
@@ -174,17 +270,18 @@ class RouletteManager:
 
                 # 2. PHA QUAY (ROLLING)
                 async with self._lock:
-                    self.status = STATUS_ROLLING
-                    self.phase_start_time = time.time()
-                    self.phase_end_time = self.phase_start_time + ROLLING_SECONDS
-                
+                    self.begin_phase(STATUS_ROLLING, ROLLING_SECONDS)
+
                 await asyncio.sleep(ROLLING_SECONDS)
 
                 # 3. PHA KẾT TOÁN (SETTLED)
+                #
+                # Pha SETTLED giu nguyen 4s nên dong ho cua client chay deu.
+                # Tra thuong Coin that (goi PikaMC, co the 10-20s) chay NE
+                # BEN trong task nen -> khong block vong quay, khong lam dong
+                # ho dinh o "0.0s".
                 async with self._lock:
-                    self.status = STATUS_SETTLED
-                    self.phase_start_time = time.time()
-                    self.phase_end_time = self.phase_start_time + SETTLED_SECONDS
+                    self.begin_phase(STATUS_SETTLED, SETTLED_SECONDS)
                     self._settle_payouts()
                     # Lưu vào lịch sử
                     win_info = WHEEL_SLOTS[self.winning_slot]
@@ -202,11 +299,15 @@ class RouletteManager:
                         self.history.pop(0)
                     self.round_id += 1
 
-                # Cộng Coin in-game thật cho người chơi thắng (ngoài khóa để
-                # không chặn vòng quay trong lúc chờ console).
-                await self.payout_real_bets()
+                # Tra thuong Coin that cho nguoi choi thang — chay NE BEN (task
+                # nen) de khong treo vong quay va khong lam dong ho client
+                # dinh o "0.0s".
+                self._start_payout()
 
-                await asyncio.sleep(SETTLED_SECONDS)
+                # Cho het pha SETTLED (dung 4s nhu thiet ke).
+                remaining = self.time_left()
+                if remaining > 0:
+                    await asyncio.sleep(remaining)
 
             except asyncio.CancelledError:
                 break
@@ -217,12 +318,23 @@ class RouletteManager:
     async def _bot_betting_phase(self):
         """Mô phỏng các bot JellyVale vào đặt cược sôi động trong 15s."""
         total_steps = 15
-        step_duration = BETTING_SECONDS / total_steps
         bot_pool = list(store.BOT_NAMES)
 
+        # Lich bot dat cuoc theo moc thoi gian cua PHA (monotonic), khong phai
+        # "sleep step_duration x 15 lan". Neu viec trong server bi treo (vi du
+        # ham `_start_payout` goi PikaMC lau), 15 lan sleep se cong don
+        # thanh mot khoang lon hon 50s -> pha BETTING bi keo dai, dong ho cua
+        # client lech. Moc cuoi cung la `self._phase_mono_end` nen luon dung
+        # 50s du co bi treo hay khong.
+        step_duration = BETTING_SECONDS / total_steps
         for step in range(total_steps):
-            await asyncio.sleep(step_duration)
+            target = self._phase_mono_start + step_duration * (step + 1)
+            delay = target - time.monotonic()
+            if delay > 0:
+                await asyncio.sleep(delay)
             if self.status != STATUS_BETTING:
+                break
+            if time.monotonic() >= self._phase_mono_end:
                 break
 
             # 60% cơ hội có 1-2 bot cược ở mỗi nhịp
@@ -230,18 +342,18 @@ class RouletteManager:
                 bot_name = random.choice(bot_pool)
                 # Đảm bảo bot có tiền
                 store.ensure_wallet(bot_name, seed=500_000, is_bot=True)
-                
+
                 # Chọn phe (Village 46%, Pillager 46%, Steve 8%)
                 target_side = random.choices(
                     [SIDE_VILLAGE, SIDE_PILLAGER, SIDE_STEVE],
                     weights=[46, 46, 8],
                     k=1
                 )[0]
-                
+
                 # Số tiền cược ngẫu nhiên phù hợp
                 bet_amounts = [1000, 2000, 5000, 10000, 20000, 50000]
                 bet_amount = random.choice(bet_amounts)
-                
+
                 async with self._lock:
                     try:
                         self.place_bet(bot_name, target_side, bet_amount, is_bot=True)
@@ -284,7 +396,11 @@ class RouletteManager:
         """Trả thưởng cho những người cược trúng cửa thắng.
 
         Chỉ ghi sổ ví web. Việc cộng Coin in-game thật do `app.bank` đảm nhiệm
-        (xem `payout_real_bets`) vì hàm này chạy đồng bộ trong vòng quay.
+        (xem `_start_payout`) vì hàm này chạy đồng bộ trong vòng quay.
+
+        Đồng thời CHOT LAI danh sách người thắng + số tiền vào
+        `_pending_payouts` để task nền cộng Coin thật cho đúng vòng này
+        (không đụng vào `self.bets` của vong sau — vong sau đã reset bets).
         """
         winning_bets = self.bets.get(self.winning_side, [])
         multiplier = MULTIPLIERS[self.winning_side]
@@ -293,31 +409,18 @@ class RouletteManager:
             payout = b["amount"] * multiplier
             store.credit(b["player"], payout, "roulette_win", f"Thắng Roulette x{multiplier}")
 
-    async def payout_real_bets(self) -> None:
-        """Cộng Coin in-game cho người chơi thật vừa thắng roulette.
-
-        Bot không có ví in-game nên bị bỏ qua. Lỗi cộng tiền được nuốt và ghi log
-        vì không thể hoàn tác vòng quay đã quay; người chơi có thể báo admin.
-        """
-        if is_dry_run():
-            return
-        winning_bets = self.bets.get(self.winning_side, [])
-        multiplier = MULTIPLIERS[self.winning_side]
-        for b in winning_bets:
-            if b.get("is_bot"):
-                continue
-            payout = int(b["amount"] * multiplier)
-            if payout <= 0:
-                continue
-            try:
-                await bank.give(b["player"], payout)
-            except (MoneyError, HTTPException) as exc:
-                log.warning("Roulette payout lỗi cho %s: %s", b["player"], exc)
+        # Chốt danh sách người chơi THẬT (bot không có ví in-game).
+        self._pending_multiplier = multiplier
+        self._pending_payouts = [
+            (b["player"], b["amount"])
+            for b in winning_bets
+            if not b.get("is_bot") and b["amount"] > 0
+        ]
 
     def get_state(self, current_player: str | None = None) -> dict[str, Any]:
         """Trả về toàn bộ trạng thái hiện tại phục vụ client polling hoặc render."""
         now = time.time()
-        time_left = max(0.0, self.phase_end_time - now)
+        time_left = self.time_left()
 
         # Tính tổng cược từng bên
         totals = {}
@@ -340,11 +443,17 @@ class RouletteManager:
             "round_id": self.round_id,
             "status": self.status,
             "time_left": round(time_left, 1),
-            "total_phase_time": (
-                BETTING_SECONDS if self.status == STATUS_BETTING
-                else ROLLING_SECONDS if self.status == STATUS_ROLLING
-                else SETTLED_SECONDS
-            ),
+            # Moc thoi gian ket thuc pha (epoch giay, dong ho server) + gioi
+            # server tai thoi diem goi. Client dung cap de dem nguoi tao, khong
+            # phai phai doi may chay co dem khong dung nhip voi server.
+            "phase_start_time": self.phase_start_time,
+            "phase_end_time": self.phase_end_time,
+            "server_time": now,
+            # Thoi luong THUC cua pha = moc ket thuc - moc bat dau. Dung
+            # `PHASE_DURATION` co dinh se sai khi pha bi keo dai (vi du luc
+            # tra thuong Coin that qua PikaMC lau hon du kien) -> thanh tien do
+            # o client se hien sai.
+            "total_phase_time": max(0.0, self.phase_end_time - self.phase_start_time),
             "hash_commit": self.hash_commit,
             "winning_slot": self.winning_slot if self.status in (STATUS_ROLLING, STATUS_SETTLED) else None,
             "winning_side": self.winning_side if self.status in (STATUS_ROLLING, STATUS_SETTLED) else None,
@@ -352,7 +461,6 @@ class RouletteManager:
             "totals": totals,
             "my_bets": my_bets,
             "recent_history": self.history[-15:],
-            "server_time": now,
         }
 
 # Global singleton

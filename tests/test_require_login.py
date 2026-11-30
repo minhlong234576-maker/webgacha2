@@ -109,10 +109,13 @@ async def main():
         print()
         print("=== 7. UI: MENU KHACH CO O KHOA + HUONG TAI TRANG DANG NHAP ===")
         await page.goto(f"{BASE}/", wait_until="load")
-        locked = await page.locator("header nav .nav-link.is-locked").count()
-        check("menu khach co 5 muc khoa", locked == 5, str(locked))
-        # Bam menu "Ruong" -> ra trang login, khong phai trang game.
-        await page.locator("header nav .nav-link.is-locked").first.click()
+        trigger = page.locator("#feature-nav-trigger")
+        locked_items = page.locator("#feature-nav-menu a.nav-link.is-locked")
+        check("nhom Nổ hũ cua khach co khoa", "is-locked" in (await trigger.get_attribute("class")))
+        check("nhom co du 5 muc khoa", await locked_items.count() == 5)
+        # Mo nhom va bam "Ruong" -> ra trang login, khong phai trang game.
+        await trigger.click()
+        await locked_items.first.click()
         await page.wait_for_load_state("load")
         check("bam menu -> den /login", "/login" in page.url, page.url)
         check("trang login hien thong bao 'can dang nhap'",

@@ -56,3 +56,8 @@ cloudflared*.log
 cloudflared*.err.log
 tunnel.log
 tunnel.err.log
+
+# File tam cua script test/QA (output server, log test, Playwright artifacts)
+.tmp_*.log
+.tmp_*.err
+.tmp_pw/
